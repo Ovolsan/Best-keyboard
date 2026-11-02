@@ -1,0 +1,324 @@
+# Клавиатура — перенесена из Comfort Keys («.Narrow О»).
+# Буквы нажимаются как физические клавиши, поэтому подписи сами меняются вместе с раскладкой RU/EN.
+# Свайпы: C V X Z A S F Y вверх — Ctrl+буква; пробел вверх — смена языка, влево/вправо — на слово;
+# ⌫ влево — удалить слово; стрелки наружу — Home/End/PgUp/PgDn. Кнопка «123» — цифровой блок.
+# Shift/Ctrl/Alt/Win: касание — на одно нажатие, двойное касание — фиксация.
+name = "Клавиатура"
+unit = 34
+visible = true
+place = "bottom"
+
+[[key]]
+at = [12.85, 0]
+size = [1, 0.6]
+tap = "switch:numpad"
+label = "123"
+
+[[key]]
+at = [0, 0.6]
+size = [1.05, 1]
+tap = "esc"
+
+[[key]]
+at = [1.05, 0.6]
+size = [0.75, 1]
+tap = "`"
+
+[[key]]
+at = [1.8, 0.6]
+size = [1.05, 1]
+tap = "q"
+
+[[key]]
+at = [2.85, 0.6]
+size = [0.95, 1]
+tap = "w"
+
+[[key]]
+at = [3.8, 0.6]
+tap = "e"
+
+[[key]]
+at = [4.8, 0.6]
+size = [1.05, 1]
+tap = "r"
+
+[[key]]
+at = [5.85, 0.6]
+tap = "t"
+
+[[key]]
+at = [6.85, 0.6]
+size = [0.95, 1]
+tap = "y"
+n = "ctrl+y"
+
+[[key]]
+at = [7.8, 0.6]
+size = [1.05, 1]
+tap = "u"
+
+[[key]]
+at = [8.85, 0.6]
+tap = "i"
+
+[[key]]
+at = [9.85, 0.6]
+tap = "o"
+
+[[key]]
+at = [10.85, 0.6]
+size = [0.95, 1]
+tap = "p"
+
+[[key]]
+at = [11.8, 0.6]
+size = [1.05, 1]
+tap = "["
+
+[[key]]
+at = [12.85, 0.6]
+tap = "]"
+
+[[key]]
+at = [13.85, 0.6]
+tap = "\\"
+
+[[key]]
+at = [14.85, 0.6]
+size = [1.15, 1]
+tap = "backspace"
+repeat = true
+w = { do = "ctrl+backspace", label = "⇤" }
+
+[[key]]
+at = [16.15, 0.6]
+tap = "7"
+
+[[key]]
+at = [17.15, 0.6]
+tap = "8"
+
+[[key]]
+at = [18.15, 0.6]
+size = [1.05, 1]
+tap = "9"
+
+[[key]]
+at = [0, 1.6]
+size = [2.05, 1]
+tap = "tab"
+
+[[key]]
+at = [2.05, 1.6]
+tap = "a"
+n = "ctrl+a"
+
+[[key]]
+at = [3.05, 1.6]
+tap = "s"
+n = "ctrl+s"
+
+[[key]]
+at = [4.05, 1.6]
+tap = "d"
+
+[[key]]
+at = [5.05, 1.6]
+tap = "f"
+n = "ctrl+f"
+
+[[key]]
+at = [6.05, 1.6]
+size = [1.05, 1]
+tap = "g"
+
+[[key]]
+at = [7.1, 1.6]
+size = [0.95, 1]
+tap = "h"
+
+[[key]]
+at = [8.05, 1.6]
+tap = "j"
+
+[[key]]
+at = [9.05, 1.6]
+size = [1.05, 1]
+tap = "k"
+
+[[key]]
+at = [10.1, 1.6]
+tap = "l"
+
+[[key]]
+at = [11.1, 1.6]
+size = [0.95, 1]
+tap = ";"
+
+[[key]]
+at = [12.05, 1.6]
+size = [1.05, 1]
+tap = "'"
+
+[[key]]
+at = [13.1, 1.6]
+size = [2.9, 1]
+tap = "enter"
+
+[[key]]
+at = [16.15, 1.6]
+tap = "4"
+
+[[key]]
+at = [17.15, 1.6]
+tap = "5"
+
+[[key]]
+at = [18.15, 1.6]
+size = [1.05, 1]
+tap = "6"
+
+[[key]]
+at = [0, 2.6]
+size = [2.5, 1]
+tap = "mod:shift"
+
+[[key]]
+at = [2.5, 2.6]
+tap = "z"
+n = "ctrl+z"
+
+[[key]]
+at = [3.5, 2.6]
+size = [0.95, 1]
+tap = "x"
+n = "ctrl+x"
+
+[[key]]
+at = [4.5, 2.6]
+size = [1.05, 1]
+tap = "c"
+n = "ctrl+c"
+
+[[key]]
+at = [5.5, 2.6]
+tap = "v"
+n = "ctrl+v"
+
+[[key]]
+at = [6.5, 2.6]
+tap = "b"
+
+[[key]]
+at = [7.5, 2.6]
+tap = "n"
+
+[[key]]
+at = [8.5, 2.6]
+tap = "m"
+
+[[key]]
+at = [9.5, 2.6]
+tap = ","
+
+[[key]]
+at = [10.5, 2.6]
+tap = "."
+
+[[key]]
+at = [11.5, 2.6]
+tap = "/"
+
+[[key]]
+at = [12.5, 2.6]
+tap = "up"
+repeat = true
+n = { do = "pgup", label = "⇞" }
+
+[[key]]
+at = [13.5, 2.6]
+size = [2.5, 1]
+tap = "mod:rshift"
+
+[[key]]
+at = [16.15, 2.6]
+tap = "1"
+
+[[key]]
+at = [17.15, 2.6]
+tap = "2"
+
+[[key]]
+at = [18.15, 2.6]
+size = [1.05, 1]
+tap = "3"
+
+[[key]]
+at = [0, 3.6]
+size = [1.6, 1]
+tap = "mod:ctrl"
+
+[[key]]
+at = [1.6, 3.6]
+size = [1.3, 1]
+tap = "mod:win"
+
+[[key]]
+at = [2.85, 3.6]
+size = [1.25, 1]
+tap = "mod:alt"
+
+[[key]]
+at = [4.1, 3.6]
+size = [5.25, 1]
+tap = "space"
+n = "lang"
+w = "ctrl+left"
+e = "ctrl+right"
+
+[[key]]
+at = [9.35, 3.6]
+size = [1.15, 1]
+tap = "mod:ralt"
+
+[[key]]
+at = [10.5, 3.6]
+tap = "apps"
+
+[[key]]
+at = [11.5, 3.6]
+tap = "left"
+repeat = true
+w = { do = "home", label = "⇱" }
+
+[[key]]
+at = [12.5, 3.6]
+tap = "down"
+repeat = true
+s = { do = "pgdn", label = "⇟" }
+
+[[key]]
+at = [13.5, 3.6]
+size = [1.05, 1]
+tap = "right"
+repeat = true
+e = { do = "end", label = "⇲" }
+
+[[key]]
+at = [14.55, 3.6]
+size = [1.45, 1]
+tap = "mod:rctrl"
+
+[[key]]
+at = [16.15, 3.6]
+tap = "0"
+
+[[key]]
+at = [17.15, 3.6]
+tap = "-"
+
+[[key]]
+at = [18.15, 3.6]
+size = [1.05, 1]
+tap = "="

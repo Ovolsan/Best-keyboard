@@ -1,0 +1,4 @@
+# Компоновщик и библиотеки MinGW берутся из комплекта Rust, даже если в PATH есть
+# другой MinGW (w64devkit нужен только ради dlltool).
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Clink-self-contained=yes"]

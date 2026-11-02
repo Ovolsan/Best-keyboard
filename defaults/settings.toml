@@ -1,0 +1,33 @@
+# Общие настройки Best keyboard. Файл перечитывается сам после сохранения.
+
+# Шрифт подписей (как в Comfort Keys).
+font = "Comfortaa"
+bold = true
+
+# Насколько провести по клавише, чтобы получился свайп, — в долях размера клавиши.
+swipe_distance = 0.4
+# Через сколько миллисекунд нажатие считается долгим (повтор, перетаскивание).
+long_press_ms = 450
+# Скорость автоповтора: пауза между повторами, мс.
+repeat_interval_ms = 40
+# Окно для двойного касания Shift/Ctrl/Alt/Win (фиксация), мс.
+double_tap_ms = 350
+# false — внутри панелей отключены системные жесты пера Windows
+# («зажатие = правый клик», флики, круги-отклики). В других программах всё работает как обычно.
+pen_windows_gestures = false
+
+# Цвета: #RRGGBB или #RRGGBBAA (последние две цифры — непрозрачность).
+[theme]
+background = "#01202B"
+key = "#032E3D"
+key_accent = "#0A4F66"
+key_hover = "#3F3F3F"
+key_pressed = "#CBE6FA"
+key_latched = "#5A848F"
+key_locked = "#CBE6FA"
+text = "#D5D5D5"
+text_pressed = "#000000"
+hint = "#8FB3BF"
+hint_active = "#FFFFFF"
+border = "#5A848F"
+radius = 0.12

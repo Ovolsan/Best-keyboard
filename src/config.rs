@@ -1,0 +1,536 @@
+//! Файлы настроек: общие настройки, панели и сохранённое положение окон.
+//!
+//! ```text
+//! config/
+//!   settings.toml   — шрифт, цвета, чувствительность жестов
+//!   state.toml      — где стоят панели и какие показаны (пишет программа)
+//!   panels/*.toml   — по файлу на панель; имя файла = id панели
+//! ```
+
+use crate::action::{self, Action};
+use crate::gesture::Dir;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    /// `0xRRGGBBAA`
+    pub const fn rgba(v: u32) -> Color {
+        Color {
+            r: ((v >> 24) & 0xFF) as f32 / 255.0,
+            g: ((v >> 16) & 0xFF) as f32 / 255.0,
+            b: ((v >> 8) & 0xFF) as f32 / 255.0,
+            a: (v & 0xFF) as f32 / 255.0,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Color> {
+        let hex = s.trim().strip_prefix('#')?;
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        match hex.len() {
+            6 => Some(Color::rgba(v << 8 | 0xFF)),
+            8 => Some(Color::rgba(v)),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Color, D::Error> {
+        let s = String::deserialize(d)?;
+        Color::parse(&s).ok_or_else(|| D::Error::custom(format!("цвет «{s}»: нужен вид #RRGGBB или #RRGGBBAA")))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub font: String,
+    pub bold: bool,
+    /// Сколько нужно провести, чтобы нажатие стало свайпом, в долях ячейки.
+    pub swipe_distance: f32,
+    pub long_press_ms: u32,
+    pub repeat_interval_ms: u32,
+    pub double_tap_ms: u32,
+    /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
+    pub pen_windows_gestures: bool,
+    pub theme: Theme,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            font: "Segoe UI".into(),
+            bold: false,
+            swipe_distance: 0.4,
+            long_press_ms: 450,
+            repeat_interval_ms: 40,
+            double_tap_ms: 350,
+            pen_windows_gestures: false,
+            theme: Theme::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Theme {
+    pub background: Color,
+    pub key: Color,
+    pub key_accent: Color,
+    pub key_hover: Color,
+    pub key_pressed: Color,
+    pub key_latched: Color,
+    pub key_locked: Color,
+    pub text: Color,
+    pub text_pressed: Color,
+    pub hint: Color,
+    pub hint_active: Color,
+    pub border: Color,
+    /// Скругление клавиш в долях ячейки.
+    pub radius: f32,
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme {
+            background: Color::rgba(0x01202BFF),
+            key: Color::rgba(0x032E3DFF),
+            key_accent: Color::rgba(0x0A4F66FF),
+            key_hover: Color::rgba(0x3F3F3FFF),
+            key_pressed: Color::rgba(0xCBE6FAFF),
+            key_latched: Color::rgba(0x5A848FFF),
+            key_locked: Color::rgba(0xCBE6FAFF),
+            text: Color::rgba(0xD5D5D5FF),
+            text_pressed: Color::rgba(0x000000FF),
+            hint: Color::rgba(0x8FB3BFFF),
+            hint_active: Color::rgba(0xFFFFFFFF),
+            border: Color::rgba(0x5A848FFF),
+            radius: 0.12,
+        }
+    }
+}
+
+/// Где поставить панель при первом показе.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Place {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Debug)]
+pub struct PanelDef {
+    pub name: String,
+    /// Размер ячейки при масштабе 100%, в точках.
+    pub unit: f32,
+    pub gap: f32,
+    pub padding: f32,
+    pub opacity: f32,
+    pub background: bool,
+    /// Не прятать кнопкой «показать/спрятать панели».
+    pub pinned: bool,
+    /// Показывать при первом запуске.
+    pub visible: bool,
+    pub place: Place,
+    pub keys: Vec<KeyDef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyDef {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: Option<String>,
+    pub tap: Vec<Action>,
+    pub long: Vec<Action>,
+    pub repeat: bool,
+    pub swipes: [Option<Swipe>; 8],
+    pub accent: bool,
+    pub round: bool,
+    /// Размер шрифта в долях ячейки.
+    pub font: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Swipe {
+    pub actions: Vec<Action>,
+    pub label: Option<String>,
+}
+
+impl KeyDef {
+    pub fn swipe(&self, d: Dir) -> Option<&Swipe> {
+        self.swipes[d as usize].as_ref()
+    }
+
+    pub fn has_swipes(&self) -> bool {
+        self.swipes.iter().any(Option::is_some)
+    }
+
+    /// Кнопка удерживает клавиши, пока её держат (`hold:`).
+    pub fn holds(&self) -> Option<&[u16]> {
+        match self.tap.as_slice() {
+            [Action::Hold(vks)] => Some(vks),
+            _ => None,
+        }
+    }
+}
+
+// --- Формат файлов ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelFile {
+    name: Option<String>,
+    #[serde(default = "d_unit")]
+    unit: f32,
+    #[serde(default = "d_gap")]
+    gap: f32,
+    #[serde(default = "d_padding")]
+    padding: f32,
+    #[serde(default = "d_one")]
+    opacity: f32,
+    #[serde(default = "d_true")]
+    background: bool,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    visible: bool,
+    #[serde(default)]
+    place: Place,
+    #[serde(default, rename = "key")]
+    keys: Vec<KeyFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    at: [f32; 2],
+    #[serde(default = "d_size")]
+    size: [f32; 2],
+    label: Option<String>,
+    tap: Option<ActionFile>,
+    long: Option<ActionFile>,
+    #[serde(default)]
+    repeat: bool,
+    n: Option<ActionFile>,
+    ne: Option<ActionFile>,
+    e: Option<ActionFile>,
+    se: Option<ActionFile>,
+    s: Option<ActionFile>,
+    sw: Option<ActionFile>,
+    w: Option<ActionFile>,
+    nw: Option<ActionFile>,
+    #[serde(default)]
+    style: Style,
+    #[serde(default)]
+    shape: Shape,
+    font: Option<f32>,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Style {
+    #[default]
+    Normal,
+    Accent,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Shape {
+    #[default]
+    Rect,
+    Round,
+}
+
+/// `"ctrl+c"`, `["text:вс", "space"]` или `{ do = "ctrl+a", label = "Всё" }`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActionFile {
+    Steps(Steps),
+    Labeled {
+        #[serde(rename = "do")]
+        act: Steps,
+        label: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Steps {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn d_unit() -> f32 {
+    34.0
+}
+fn d_gap() -> f32 {
+    3.0
+}
+fn d_padding() -> f32 {
+    4.0
+}
+fn d_one() -> f32 {
+    1.0
+}
+fn d_true() -> bool {
+    true
+}
+fn d_size() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+impl ActionFile {
+    fn into_parts(self) -> (Steps, Option<String>) {
+        match self {
+            ActionFile::Steps(s) => (s, None),
+            ActionFile::Labeled { act, label } => (act, label),
+        }
+    }
+}
+
+fn parse_steps(steps: Steps) -> Result<Vec<Action>, String> {
+    let list = match steps {
+        Steps::One(s) => vec![s],
+        Steps::Many(v) => v,
+    };
+    list.iter().map(|s| action::parse(s)).collect()
+}
+
+fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
+    let mut keys = Vec::with_capacity(f.keys.len());
+    for (i, k) in f.keys.into_iter().enumerate() {
+        let at = |what: &str, e: String| format!("кнопка №{} ({what}): {e}", i + 1);
+        let tap = match k.tap {
+            Some(a) => parse_steps(a.into_parts().0).map_err(|e| at("tap", e))?,
+            None => Vec::new(),
+        };
+        let long = match k.long {
+            Some(a) => parse_steps(a.into_parts().0).map_err(|e| at("long", e))?,
+            None => Vec::new(),
+        };
+        let mut swipes: [Option<Swipe>; 8] = Default::default();
+        for (d, src) in Dir::ALL.into_iter().zip([k.n, k.ne, k.e, k.se, k.s, k.sw, k.w, k.nw]) {
+            if let Some(a) = src {
+                let (steps, label) = a.into_parts();
+                let actions = parse_steps(steps).map_err(|e| at(d.key(), e))?;
+                swipes[d as usize] = Some(Swipe { actions, label });
+            }
+        }
+        if k.size[0] <= 0.0 || k.size[1] <= 0.0 {
+            return Err(at("size", "размер должен быть больше нуля".into()));
+        }
+        keys.push(KeyDef {
+            x: k.at[0],
+            y: k.at[1],
+            w: k.size[0],
+            h: k.size[1],
+            label: k.label,
+            tap,
+            long,
+            repeat: k.repeat,
+            swipes,
+            accent: k.style == Style::Accent,
+            round: k.shape == Shape::Round,
+            font: k.font,
+        });
+    }
+    Ok(PanelDef {
+        name: f.name.unwrap_or_else(|| id.to_string()),
+        unit: f.unit.clamp(8.0, 400.0),
+        gap: f.gap.max(0.0),
+        padding: f.padding.max(0.0),
+        opacity: f.opacity.clamp(0.1, 1.0),
+        background: f.background,
+        pinned: f.pinned,
+        visible: f.visible,
+        place: f.place,
+        keys,
+    })
+}
+
+// --- Загрузка ----------------------------------------------------------------------------------
+
+pub struct Loaded {
+    pub settings: Settings,
+    pub panels: Vec<(String, PanelDef)>,
+    pub errors: Vec<String>,
+}
+
+/// Читает настройки и все панели. Сломанный файл не мешает остальным: ошибка попадает в `errors`.
+pub fn load(dir: &Path) -> Loaded {
+    let mut errors = Vec::new();
+    let settings = match fs::read_to_string(dir.join("settings.toml")) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            errors.push(format!("settings.toml: {}", short(&e)));
+            Settings::default()
+        }),
+        Err(_) => Settings::default(),
+    };
+    let mut panels = Vec::new();
+    for path in panel_files(dir) {
+        let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let file = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let parsed = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| toml::from_str::<PanelFile>(&text).map_err(|e| short(&e)))
+            .and_then(|f| convert_panel(&id, f));
+        match parsed {
+            Ok(def) => panels.push((id, def)),
+            Err(e) => errors.push(format!("{file}: {e}")),
+        }
+    }
+    Loaded { settings, panels, errors }
+}
+
+fn panel_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("panels"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml")))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+fn short(e: &toml::de::Error) -> String {
+    e.to_string().lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Снимок времени изменения файлов: если он поменялся, настройки перечитываются.
+pub fn fingerprint(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut files = panel_files(dir);
+    files.push(dir.join("settings.toml"));
+    files
+        .into_iter()
+        .map(|p| {
+            let t = fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, t)
+        })
+        .collect()
+}
+
+const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
+const DEFAULT_PANELS: &[(&str, &str)] = &[
+    ("keyboard.toml", include_str!("../defaults/panels/keyboard.toml")),
+    ("numpad.toml", include_str!("../defaults/panels/numpad.toml")),
+    ("base.toml", include_str!("../defaults/panels/base.toml")),
+    ("bitech-vs.toml", include_str!("../defaults/panels/bitech-vs.toml")),
+    ("bitech-vp.toml", include_str!("../defaults/panels/bitech-vp.toml")),
+    ("float.toml", include_str!("../defaults/panels/float.toml")),
+];
+
+/// При первом запуске создаёт папку настроек с панелями по умолчанию.
+pub fn ensure_defaults(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let settings = dir.join("settings.toml");
+    if !settings.exists() {
+        fs::write(settings, DEFAULT_SETTINGS)?;
+    }
+    let panels = dir.join("panels");
+    if !panels.exists() {
+        fs::create_dir_all(&panels)?;
+        for (name, text) in DEFAULT_PANELS {
+            fs::write(panels.join(name), text)?;
+        }
+    }
+    Ok(())
+}
+
+// --- Состояние окон ----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub panels: BTreeMap<String, PanelState>,
+    /// Какие панели вернуть кнопкой «показать панели».
+    #[serde(default)]
+    pub group: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PanelState {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    #[serde(default = "d_one")]
+    pub scale: f32,
+}
+
+pub fn load_state(dir: &Path) -> State {
+    fs::read_to_string(dir.join("state.toml"))
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_state(dir: &Path, state: &State) {
+    if let Ok(text) = toml::to_string(state) {
+        let header = "# Положение и видимость панелей. Файл пишет программа.\n\n";
+        let _ = fs::write(dir.join("state.toml"), format!("{header}{text}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors() {
+        assert_eq!(Color::parse("#FF0000"), Some(Color::rgba(0xFF0000FF)));
+        assert_eq!(Color::parse("#00000080").map(|c| (c.a * 255.0).round()), Some(128.0));
+        assert_eq!(Color::parse("red"), None);
+    }
+
+    #[test]
+    fn default_files_parse() {
+        let s: Settings = toml::from_str(DEFAULT_SETTINGS).expect("settings.toml");
+        assert!(s.swipe_distance > 0.0);
+        for (name, text) in DEFAULT_PANELS {
+            let f: PanelFile = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let def = convert_panel(name, f).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!def.keys.is_empty(), "{name}: нет кнопок");
+        }
+    }
+
+    #[test]
+    fn key_forms() {
+        let text = r#"
+            [[key]]
+            at = [0, 0]
+            tap = "ctrl+c"
+            n = { do = "ctrl+a", label = "Всё" }
+            s = ["text:вс", "space"]
+        "#;
+        let f: PanelFile = toml::from_str(text).unwrap();
+        let def = convert_panel("t", f).unwrap();
+        let k = &def.keys[0];
+        assert_eq!(k.swipe(Dir::N).unwrap().label.as_deref(), Some("Всё"));
+        assert_eq!(k.swipe(Dir::S).unwrap().actions.len(), 2);
+        assert!(k.swipe(Dir::E).is_none());
+    }
+}

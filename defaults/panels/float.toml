@@ -1,0 +1,25 @@
+# Плавающая кнопка.
+#   касание         — спрятать или вернуть все панели
+#   свайп вверх     — клавиатура, влево — цифры, вправо — «База», вниз — меню
+#   долгое нажатие  — подержать и тащить, чтобы переставить кнопку
+name = "Плавающая кнопка"
+unit = 60
+padding = 0
+gap = 0
+background = false
+pinned = true
+visible = true
+place = "bottom-right"
+
+[[key]]
+at = [0, 0]
+shape = "round"
+style = "accent"
+label = "⌨"
+font = 0.3
+tap = "panels"
+long = "move"
+n = { do = "panel:keyboard", label = "Кл" }
+w = { do = "panel:numpad", label = "123" }
+e = { do = "panel:base", label = "Б" }
+s = { do = "menu", label = "☰" }

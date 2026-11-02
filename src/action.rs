@@ -1,0 +1,127 @@
+//! Действия кнопок и их разбор из строк настроек.
+//!
+//! Примеры строк: `ctrl+c`, `text:вс `, `mod:shift`, `toggle:ctrl`, `hold:space`,
+//! `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`, `panels`, `lang`, `menu`, `move`.
+
+use crate::keys;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Сочетание клавиш: все, кроме последней, зажимаются по порядку, последняя нажимается.
+    Keys(Vec<u16>),
+    /// Набрать текст как есть, в любой раскладке.
+    Text(String),
+    /// Модификатор на одно нажатие: касание — до следующей клавиши, двойное касание — фиксация.
+    Sticky(u16),
+    /// Держать клавишу нажатой до повторного касания.
+    Toggle(u16),
+    /// Держать клавиши, пока кнопка нажата.
+    Hold(Vec<u16>),
+    Wait(u32),
+    /// Выполнить командную строку.
+    Run(String),
+    PanelToggle(String),
+    PanelShow(String),
+    PanelHide(String),
+    /// Заменить эту панель другой на том же месте.
+    Switch(String),
+    HideSelf,
+    /// Показать или спрятать все незакреплённые панели.
+    TogglePanels,
+    /// Следующий язык ввода в активном окне.
+    NextLanguage,
+    Menu,
+    /// Перетаскивать панель (для долгого нажатия).
+    Move,
+    Quit,
+}
+
+pub fn parse(s: &str) -> Result<Action, String> {
+    let t = s.trim_start();
+    let (head, arg) = match t.split_once(':') {
+        Some((h, a)) => (h.trim().to_lowercase(), Some(a)),
+        None => (t.trim().to_lowercase(), None),
+    };
+    let need = |a: Option<&str>| -> Result<String, String> {
+        match a.map(str::trim) {
+            Some(v) if !v.is_empty() => Ok(v.to_string()),
+            _ => Err(format!("«{s}»: после «{head}:» нужно значение")),
+        }
+    };
+    let action = match (head.as_str(), arg) {
+        ("text", Some(a)) => Action::Text(a.to_string()),
+        ("mod", a) => Action::Sticky(one_key(&need(a)?)?),
+        ("toggle", a) => Action::Toggle(one_key(&need(a)?)?),
+        ("hold", a) => Action::Hold(combo(&need(a)?)?),
+        ("wait", a) => Action::Wait(need(a)?.parse().map_err(|_| format!("«{s}»: пауза задаётся в миллисекундах"))?),
+        ("run", a) => Action::Run(need(a)?),
+        ("panel", a) => Action::PanelToggle(need(a)?),
+        ("show", a) => Action::PanelShow(need(a)?),
+        ("hide", Some(a)) => Action::PanelHide(need(Some(a))?),
+        ("switch", a) => Action::Switch(need(a)?),
+        ("vk", Some(_)) => Action::Keys(combo(t)?),
+        ("hide", None) => Action::HideSelf,
+        ("panels", None) => Action::TogglePanels,
+        ("lang", None) => Action::NextLanguage,
+        ("menu", None) => Action::Menu,
+        ("move", None) => Action::Move,
+        ("quit", None) => Action::Quit,
+        (_, None) => Action::Keys(combo(t)?),
+        (h, Some(_)) => return Err(format!("«{s}»: неизвестное действие «{h}:»")),
+    };
+    Ok(action)
+}
+
+fn one_key(name: &str) -> Result<u16, String> {
+    keys::parse(name).ok_or_else(|| format!("неизвестная клавиша «{name}»"))
+}
+
+/// `ctrl+shift+a` → коды клавиш. Знак плюс на цифровом блоке пишется `num+`.
+fn combo(s: &str) -> Result<Vec<u16>, String> {
+    let mut parts: Vec<String> = Vec::new();
+    for p in s.split('+') {
+        match parts.last_mut() {
+            Some(last) if p.is_empty() => last.push('+'),
+            _ => parts.push(p.to_string()),
+        }
+    }
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        return Err(format!("«{s}»: пустая клавиша в сочетании"));
+    }
+    parts.iter().map(|p| one_key(p)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    #[test]
+    fn combos() {
+        assert_eq!(parse("ctrl+c"), Ok(Action::Keys(vec![VK_LCONTROL.0, b'C' as u16])));
+        assert_eq!(parse("ctrl+num+"), Ok(Action::Keys(vec![VK_LCONTROL.0, VK_ADD.0])));
+        assert_eq!(parse("Enter"), Ok(Action::Keys(vec![VK_RETURN.0])));
+        assert_eq!(parse("vk:233"), Ok(Action::Keys(vec![233])));
+        assert!(parse("ctrl+").is_err());
+    }
+
+    #[test]
+    fn text_keeps_spaces() {
+        assert_eq!(parse("text:вс "), Ok(Action::Text("вс ".into())));
+        assert_eq!(parse("text: a:b"), Ok(Action::Text(" a:b".into())));
+    }
+
+    #[test]
+    fn commands() {
+        assert_eq!(parse("mod:shift"), Ok(Action::Sticky(VK_LSHIFT.0)));
+        assert_eq!(parse("toggle:ctrl"), Ok(Action::Toggle(VK_LCONTROL.0)));
+        assert_eq!(parse("hold:space"), Ok(Action::Hold(vec![VK_SPACE.0])));
+        assert_eq!(parse("wait:150"), Ok(Action::Wait(150)));
+        assert_eq!(parse("panel:numpad"), Ok(Action::PanelToggle("numpad".into())));
+        assert_eq!(parse("hide"), Ok(Action::HideSelf));
+        assert_eq!(parse("hide:base"), Ok(Action::PanelHide("base".into())));
+        assert_eq!(parse("panels"), Ok(Action::TogglePanels));
+        assert!(parse("panel:").is_err());
+        assert!(parse("blah:1").is_err());
+    }
+}

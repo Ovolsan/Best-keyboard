@@ -1,0 +1,108 @@
+//! Отправка нажатий в систему через SendInput.
+//!
+//! Программа помнит, какие клавиши она сейчас держит нажатыми, чтобы отпустить их
+//! при выходе или аварии: иначе в системе «залипнет» Shift или Ctrl.
+
+use crate::keys;
+use std::sync::Mutex;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// Метка наших событий в `dwExtraInfo` («BKEY»).
+pub const TAG: usize = 0x424B_4559;
+
+static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+fn key_event(vk: u16, up: bool) -> INPUT {
+    let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    if sc & 0xFF00 == 0xE000 || keys::is_extended(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: (sc & 0xFF) as u16,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
+    }
+}
+
+fn unicode_event(unit: u16, up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: TAG },
+        },
+    }
+}
+
+fn send(events: &[INPUT]) {
+    if !events.is_empty() {
+        unsafe { SendInput(events, size_of::<INPUT>() as i32) };
+    }
+}
+
+fn held() -> std::sync::MutexGuard<'static, Vec<u16>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn is_held(vk: u16) -> bool {
+    held().contains(&vk)
+}
+
+pub fn press(vk: u16) {
+    send(&[key_event(vk, false)]);
+    let mut h = held();
+    if !h.contains(&vk) {
+        h.push(vk);
+    }
+}
+
+pub fn release(vk: u16) {
+    send(&[key_event(vk, true)]);
+    held().retain(|&k| k != vk);
+}
+
+/// Нажимает сочетание. Клавиши, которые программа уже держит (зафиксированный Shift), не трогает.
+pub fn combo(vks: &[u16]) {
+    let keys: Vec<u16> = vks.iter().copied().filter(|&vk| !is_held(vk)).collect();
+    let mut events: Vec<INPUT> = keys.iter().map(|&vk| key_event(vk, false)).collect();
+    events.extend(keys.iter().rev().map(|&vk| key_event(vk, true)));
+    send(&events);
+}
+
+/// Печатает текст символами Юникода — не зависит от раскладки. Перевод строки и Tab — обычными клавишами.
+pub fn text(s: &str) {
+    let mut events = Vec::new();
+    for c in s.chars() {
+        match c {
+            '\n' => events.extend([key_event(VK_RETURN.0, false), key_event(VK_RETURN.0, true)]),
+            '\t' => events.extend([key_event(VK_TAB.0, false), key_event(VK_TAB.0, true)]),
+            '\r' => {}
+            _ => {
+                let mut buf = [0u16; 2];
+                for &unit in c.encode_utf16(&mut buf).iter() {
+                    events.push(unicode_event(unit, false));
+                    events.push(unicode_event(unit, true));
+                }
+            }
+        }
+    }
+    send(&events);
+}
+
+/// Отпускает всё, что программа держит нажатым.
+pub fn release_all() {
+    let vks: Vec<u16> = held().drain(..).collect();
+    let events: Vec<INPUT> = vks.iter().rev().map(|&vk| key_event(vk, true)).collect();
+    send(&events);
+}

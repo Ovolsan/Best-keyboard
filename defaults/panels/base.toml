@@ -1,0 +1,53 @@
+# «База» — перенесена из TabletFriend (база.yaml).
+# Shift и Ctrl здесь держатся нажатыми до повторного касания, как «toggle» в TabletFriend:
+# удобно для выделения пером с Shift или Ctrl.
+name = "База"
+unit = 48
+place = "right"
+visible = true
+
+[[key]]
+at = [0, 0]
+tap = "ctrl+c"
+label = "Копир."
+
+[[key]]
+at = [1, 0]
+tap = "ctrl+v"
+label = "Встав."
+
+[[key]]
+at = [0, 1]
+tap = "ctrl+x"
+label = "Выреж."
+
+[[key]]
+at = [1, 1]
+tap = "ctrl+a"
+label = "Всё"
+
+[[key]]
+at = [0, 2]
+tap = "enter"
+label = "⏎"
+
+[[key]]
+at = [1, 2]
+tap = "delete"
+label = "Del"
+repeat = true
+
+[[key]]
+at = [0, 3]
+tap = "toggle:shift"
+label = "⇧"
+
+[[key]]
+at = [1, 3]
+tap = "space"
+label = "␣"
+
+[[key]]
+at = [0, 4]
+tap = "toggle:ctrl"
+label = "Ctrl"
