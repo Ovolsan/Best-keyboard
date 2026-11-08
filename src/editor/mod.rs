@@ -32,10 +32,17 @@ pub fn run(opts: Options) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
-    use windows::core::{HSTRING, w};
+    use windows::core::HSTRING;
     unsafe {
-        // Один редактор на всех: второй запуск просто выводит первый на передний план.
-        let _guard = CreateMutexW(None, false, w!("Local\\BestKeyboard.Editor")).map_err(|e| e.to_string())?;
+        // Один редактор на папку настроек: второй запуск просто выводит первый на передний план.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            opts.dir.canonicalize().unwrap_or_else(|_| opts.dir.clone()).hash(&mut h);
+            h.finish()
+        };
+        let name = HSTRING::from(format!("Local\\BestKeyboard.Editor.{key:016x}"));
+        let _guard = CreateMutexW(None, false, &name).map_err(|e| e.to_string())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(None, &HSTRING::from(TITLE)) {
                 let _ = ShowWindow(h, SW_RESTORE);
@@ -52,6 +59,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             options,
             Box::new(move |cc| {
                 let glyphs = setup_fonts(&cc.egui_ctx);
+                square_style(&cc.egui_ctx);
                 Ok(Box::new(Editor::new(opts, glyphs)))
             }),
         )
@@ -89,6 +97,24 @@ fn setup_fonts(ctx: &egui::Context) -> Vec<char> {
     glyphs
 }
 
+/// Интерфейс без скруглений: окна, меню, кнопки, поля, ползунки.
+fn square_style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.window_corner_radius = CornerRadius::ZERO;
+        v.menu_corner_radius = CornerRadius::ZERO;
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = CornerRadius::ZERO;
+        }
+        v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.5 };
+    });
+}
+
+/// Шаги действия без пустых строк и подпись — для сравнения.
+fn filled(a: &Act) -> (Vec<&str>, Option<&str>) {
+    (a.steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect(), a.label.as_deref().filter(|l| !l.is_empty()))
+}
+
 fn icon_family() -> FontFamily {
     FontFamily::Name("icons".into())
 }
@@ -112,9 +138,11 @@ enum Tab {
 }
 
 enum Drag {
-    /// Сдвиг считается от точки захвата и округляется до шага сетки: кнопка не «прыгает».
-    Move { i: usize, grab: Vec2, from: [f32; 2] },
+    /// Сдвиг считается от точки захвата и округляется до шага сетки: кнопки не «прыгают».
+    Move { grab: Vec2, from: Vec<(usize, [f32; 2])> },
     Resize { i: usize },
+    /// Рамка выделения по пустому месту; `base` — что было выделено до неё (с Ctrl/Shift).
+    Select { start: Pos2, base: Vec<usize> },
 }
 
 struct Editor {
@@ -122,7 +150,8 @@ struct Editor {
     tab: Tab,
     panel_list: Vec<(String, String)>,
     doc: Option<PanelDoc>,
-    selected: Option<usize>,
+    /// Выделенные кнопки; последняя — основная (её свойства показываются при одной кнопке).
+    selected: Vec<usize>,
     slot: Slot,
     grid: f32,
     drag: Option<Drag>,
@@ -156,7 +185,7 @@ impl Editor {
             tab: if opts.settings { Tab::Settings } else { Tab::Panels },
             panel_list: Vec::new(),
             doc: None,
-            selected: None,
+            selected: Vec::new(),
             slot: Slot::Tap,
             grid: 0.25,
             drag: None,
@@ -182,7 +211,7 @@ impl Editor {
         let first = opts.panel.or_else(|| ed.panel_list.first().map(|(id, _)| id.clone()));
         if let Some(id) = first {
             ed.open(&id);
-            ed.selected = opts.key.filter(|&k| ed.doc.as_ref().is_some_and(|d| k < d.panel.keys.len()));
+            ed.selected = opts.key.filter(|&k| ed.doc.as_ref().is_some_and(|d| k < d.panel.keys.len())).into_iter().collect();
         }
         ed
     }
@@ -224,7 +253,7 @@ impl Editor {
                 self.error = Some(format!("{id}.toml: {e}"));
             }
         }
-        self.selected = None;
+        self.selected.clear();
         self.slot = Slot::Tap;
         self.undo.clear();
         self.redo.clear();
@@ -322,9 +351,7 @@ impl Editor {
         if let Ok(mut nd) = PanelDoc::parse(&id, path, &text) {
             self.last_text = nd.render();
             self.last_panel = Some(nd.panel.clone());
-            if self.selected.is_some_and(|i| i >= nd.panel.keys.len()) {
-                self.selected = None;
-            }
+            self.selected.retain(|&i| i < nd.panel.keys.len());
             self.doc = Some(nd);
             self.dirty_at = Some(Instant::now());
             self.last_push = Instant::now() - UNDO_MERGE * 2;
@@ -426,7 +453,7 @@ impl Editor {
             return;
         }
         let typing = ctx.text_edit_focused();
-        let (undo, redo, del, dup, arrows) = ctx.input(|i| {
+        let (undo, redo, del, dup, all, arrows) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             // В русской раскладке «логическая» клавиша — «я», поэтому смотрим и на физическую.
             let key_pressed = |k: Key| {
@@ -449,6 +476,7 @@ impl Editor {
                 cmd && (key_pressed(Key::Y) || (key_pressed(Key::Z) && i.modifiers.shift)),
                 key_pressed(Key::Delete),
                 cmd && key_pressed(Key::D),
+                cmd && key_pressed(Key::A),
                 arrows,
             )
         });
@@ -461,17 +489,58 @@ impl Editor {
         if redo {
             self.redo();
         }
-        let (Some(i), Some(d)) = (self.selected, self.doc.as_mut()) else { return };
-        if del {
-            d.remove_key(i);
-            self.selected = None;
-        } else if dup {
-            self.selected = Some(d.duplicate_key(i));
-        } else if arrows != (0.0, 0.0) {
-            let k = &mut d.panel.keys[i];
-            k.at[0] = (k.at[0] + arrows.0 * self.grid).max(0.0);
-            k.at[1] = (k.at[1] + arrows.1 * self.grid).max(0.0);
+        if all && let Some(d) = self.doc.as_ref() {
+            self.selected = (0..d.panel.keys.len()).collect();
         }
+        if del {
+            self.delete_selected();
+        } else if dup {
+            self.duplicate_selected();
+        } else if arrows != (0.0, 0.0)
+            && let Some(d) = self.doc.as_mut()
+        {
+            // Группа сдвигается целиком и не заходит за левый и верхний край.
+            let keys: Vec<&EdKey> = self.selected.iter().filter_map(|&i| d.panel.keys.get(i)).collect();
+            let min_x = keys.iter().map(|k| k.at[0]).fold(f32::MAX, f32::min);
+            let min_y = keys.iter().map(|k| k.at[1]).fold(f32::MAX, f32::min);
+            let dx = (arrows.0 * self.grid).max(-min_x);
+            let dy = (arrows.1 * self.grid).max(-min_y);
+            for &i in &self.selected {
+                if let Some(k) = d.panel.keys.get_mut(i) {
+                    k.at = [k.at[0] + dx, k.at[1] + dy];
+                }
+            }
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let mut sel = std::mem::take(&mut self.selected);
+        sel.sort_unstable();
+        sel.dedup();
+        let len = d.panel.keys.len();
+        for i in sel.into_iter().rev().filter(|&i| i < len) {
+            d.remove_key(i);
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let sel: Vec<usize> = self.selected.iter().copied().filter(|&i| i < d.panel.keys.len()).collect();
+        self.selected = sel.into_iter().map(|i| d.duplicate_key(i)).collect();
+    }
+
+    /// Новая кнопка 1×1 в первом свободном месте — слева направо, сверху вниз.
+    fn add_key_free(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let busy = |x: f32, y: f32| {
+            d.panel.keys.iter().any(|k| x < k.at[0] + k.size[0] - 0.01 && x + 0.99 > k.at[0] && y < k.at[1] + k.size[1] - 0.01 && y + 0.99 > k.at[1])
+        };
+        let width = d.panel.keys.iter().map(|k| k.at[0] + k.size[0]).fold(4.0f32, f32::max).ceil() as i32;
+        let spot = (0..200).flat_map(|y| (0..width).map(move |x| (x as f32, y as f32))).find(|&(x, y)| !busy(x, y)).unwrap_or((0.0, 0.0));
+        let i = d.add_key(EdKey { at: [spot.0, spot.1], ..EdKey::default() });
+        self.selected = vec![i];
+        self.slot = Slot::Tap;
     }
 
     fn panels_tab(&mut self, ui: &mut egui::Ui) {
@@ -489,6 +558,9 @@ impl Editor {
                 });
                 if let Some(id) = pick {
                     self.open(&id);
+                }
+                if ui.button("+ Кнопка").on_hover_text("Добавить кнопку на свободное место (или двойной щелчок по пустому месту холста)").clicked() {
+                    self.add_key_free();
                 }
                 if ui.button("+ Новая панель").clicked() {
                     self.create_panel();
@@ -553,16 +625,16 @@ impl Editor {
 
         egui::Panel::right("props").default_size(400.0).min_size(330.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if self.selected.is_some() {
-                    self.key_props(ui);
-                } else {
-                    self.panel_props(ui);
+                match self.selected.len() {
+                    0 => self.panel_props(ui),
+                    1 => self.key_props(ui),
+                    _ => self.multi_props(ui),
                 }
             });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.weak("Тащите кнопку — переставить, уголок справа внизу — размер. Двойной щелчок по пустому месту — новая кнопка. Del — удалить, Ctrl+D — копия, стрелки — сдвиг.");
+            ui.weak("Тащите кнопку — переставить, уголок — размер. Новая кнопка — «+ Кнопка» или двойной щелчок по пустому месту. Несколько кнопок — Ctrl/Shift+щелчок или рамка по пустому месту, Ctrl+A — все. Del — удалить, Ctrl+D — копия, стрелки — сдвиг.");
             self.canvas(ui);
         });
     }
@@ -586,7 +658,7 @@ impl Editor {
 
         // Сетка и фон панели.
         let used = Rect::from_min_max(origin, to_screen(cols - 1.0, rows - 1.0));
-        painter.rect_filled(used.expand(4.0), CornerRadius::same(8), color32(theme.background));
+        painter.rect_filled(used.expand(4.0), CornerRadius::ZERO, color32(theme.background));
         let dot = Color32::from_white_alpha(30);
         let mut gy = 0.0;
         while gy <= rows {
@@ -627,39 +699,68 @@ impl Editor {
                 let (anchor, pos) = slot_anchor(slot, r.shrink(3.0));
                 painter.text(pos, anchor, t, FontId::proportional(cell * 0.2), hint);
             }
-            if self.selected == Some(i) {
-                painter.rect_stroke(r.expand(2.0), CornerRadius::same(radius), Stroke::new(2.0, Color32::from_rgb(255, 200, 60)), StrokeKind::Outside);
-                painter.rect_filled(handle(r), CornerRadius::same(2), Color32::from_rgb(255, 200, 60));
+            if self.selected.contains(&i) {
+                let gold = Color32::from_rgb(255, 200, 60);
+                painter.rect_stroke(r.expand(2.0), CornerRadius::ZERO, Stroke::new(2.0, gold), StrokeKind::Outside);
+                if self.selected.len() == 1 {
+                    painter.rect_filled(handle(r), CornerRadius::ZERO, gold);
+                }
             }
         }
 
         let cell_of = |p: Pos2| (p - origin) / cell;
         let snap = |v: f32| (v / grid).round() * grid;
         let hit = |p: Pos2| keys.iter().enumerate().rev().find(|(_, k)| key_rect(k).contains(p)).map(|(i, _)| i);
+        // Ctrl или Shift — добавить к выделению или убрать из него.
+        let add = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
 
         if resp.drag_started()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            self.drag = match self.selected {
-                Some(i) if i < keys.len() && handle(key_rect(&keys[i])).contains(p) => Some(Drag::Resize { i }),
-                _ => hit(p).map(|i| Drag::Move { i, grab: cell_of(p), from: keys[i].at }),
+            let single = match self.selected.as_slice() {
+                [i] if *i < keys.len() => Some(*i),
+                _ => None,
             };
-            if let Some(Drag::Move { i, .. }) = self.drag {
-                self.selected = Some(i);
-            }
+            self.drag = match (single, hit(p)) {
+                (Some(i), _) if handle(key_rect(&keys[i])).contains(p) => Some(Drag::Resize { i }),
+                (_, Some(i)) => {
+                    if !self.selected.contains(&i) {
+                        if !add {
+                            self.selected.clear();
+                        }
+                        self.selected.push(i);
+                    }
+                    let from = self.selected.iter().filter(|&&j| j < keys.len()).map(|&j| (j, keys[j].at)).collect();
+                    Some(Drag::Move { grab: cell_of(p), from })
+                }
+                (_, None) => Some(Drag::Select { start: p, base: if add { self.selected.clone() } else { Vec::new() } }),
+            };
         }
         if resp.dragged()
             && let (Some(p), Some(drag)) = (resp.interact_pointer_pos(), &self.drag)
         {
             let c = cell_of(p);
-            match *drag {
-                Drag::Move { i, grab, from } => {
-                    let k = &mut d.panel.keys[i];
-                    k.at = [(from[0] + snap(c.x - grab.x)).max(0.0), (from[1] + snap(c.y - grab.y)).max(0.0)];
+            match drag {
+                Drag::Move { grab, from } => {
+                    let min_x = from.iter().map(|(_, at)| at[0]).fold(f32::MAX, f32::min);
+                    let min_y = from.iter().map(|(_, at)| at[1]).fold(f32::MAX, f32::min);
+                    let dx = snap(c.x - grab.x).max(-min_x);
+                    let dy = snap(c.y - grab.y).max(-min_y);
+                    for &(i, at) in from {
+                        d.panel.keys[i].at = [at[0] + dx, at[1] + dy];
+                    }
                 }
                 Drag::Resize { i } => {
-                    let k = &mut d.panel.keys[i];
+                    let k = &mut d.panel.keys[*i];
                     k.size = [snap(c.x - k.at[0]).max(grid.max(0.25)), snap(c.y - k.at[1]).max(grid.max(0.25))];
+                }
+                Drag::Select { start, base } => {
+                    let band = Rect::from_two_pos(*start, p);
+                    let mut sel = base.clone();
+                    sel.extend((0..keys.len()).filter(|i| !base.contains(i) && key_rect(&keys[*i]).intersects(band)));
+                    self.selected = sel;
+                    painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 200, 60, 30));
+                    painter.rect_stroke(band, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_rgb(255, 200, 60)), StrokeKind::Inside);
                 }
             }
         }
@@ -672,12 +773,23 @@ impl Editor {
         {
             let c = cell_of(p);
             let key = EdKey { at: [(c.x - 0.5).max(0.0).floor(), (c.y - 0.5).max(0.0).floor()], ..EdKey::default() };
-            self.selected = Some(d.add_key(key));
+            self.selected = vec![d.add_key(key)];
             self.slot = Slot::Tap;
         } else if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            self.selected = hit(p);
+            match (hit(p), add) {
+                (Some(i), true) => {
+                    if let Some(n) = self.selected.iter().position(|&j| j == i) {
+                        self.selected.remove(n);
+                    } else {
+                        self.selected.push(i);
+                    }
+                }
+                (Some(i), false) => self.selected = vec![i],
+                (None, true) => {}
+                (None, false) => self.selected.clear(),
+            }
             ui.memory_mut(|m| m.stop_text_input());
         }
     }
@@ -763,11 +875,11 @@ impl Editor {
     }
 
     fn key_props(&mut self, ui: &mut egui::Ui) {
-        let Some(i) = self.selected else { return };
+        let Some(&i) = self.selected.first() else { return };
         let grid = self.grid;
         let Some(d) = self.doc.as_mut() else { return };
         if i >= d.panel.keys.len() {
-            self.selected = None;
+            self.selected.clear();
             return;
         }
         let mut action = None;
@@ -785,16 +897,16 @@ impl Editor {
         });
         match action {
             Some("back") => {
-                self.selected = None;
+                self.selected.clear();
                 return;
             }
             Some("dup") => {
-                self.selected = Some(d.duplicate_key(i));
+                self.selected = vec![d.duplicate_key(i)];
                 return;
             }
             Some("del") => {
                 d.remove_key(i);
-                self.selected = None;
+                self.selected.clear();
                 return;
             }
             _ => {}
@@ -900,6 +1012,168 @@ impl Editor {
         action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording);
     }
 
+    /// Свойства сразу нескольких кнопок. Показываются значения первой; изменённое поле
+    /// переносится на все выделенные, остальные поля у каждой кнопки остаются своими.
+    fn multi_props(&mut self, ui: &mut egui::Ui) {
+        let grid = self.grid;
+        let Some(d) = self.doc.as_mut() else { return };
+        self.selected.retain(|&i| i < d.panel.keys.len());
+        if self.selected.is_empty() {
+            return;
+        }
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("← Панель").on_hover_text("Снять выделение").clicked() {
+                action = Some("back");
+            }
+            ui.heading(format!("Выбрано кнопок: {}", self.selected.len()));
+            if ui.button("Копии").on_hover_text("Ctrl+D").clicked() {
+                action = Some("dup");
+            }
+            if ui.button("Удалить").on_hover_text("Del").clicked() {
+                action = Some("del");
+            }
+        });
+        match action {
+            Some("back") => return self.selected.clear(),
+            Some("dup") => return self.duplicate_selected(),
+            Some("del") => return self.delete_selected(),
+            _ => {}
+        }
+        ui.weak("Меняется сразу у всех выделенных. Ctrl/Shift+щелчок — добавить или убрать кнопку.");
+        let keys: Vec<EdKey> = self.selected.iter().map(|&i| d.panel.keys[i].clone()).collect();
+        let differs = |f: &dyn Fn(&EdKey) -> String| keys.iter().any(|k| f(k) != f(&keys[0]));
+        let mark = |ui: &mut egui::Ui, mixed: bool| {
+            if mixed {
+                ui.weak("(разное)");
+            }
+        };
+        let orig = keys[0].clone();
+        let mut proto = orig.clone();
+
+        ui.add_space(6.0);
+        egui::Grid::new("multi_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Размер");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut proto.size[0]).range(0.1..=40.0).speed(grid * 0.2));
+                ui.add(egui::DragValue::new(&mut proto.size[1]).range(0.1..=40.0).speed(grid * 0.2));
+                mark(ui, differs(&|k| format!("{:?}", k.size)));
+            });
+            ui.end_row();
+            ui.label("Вид");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut proto.accent, "другой цвет");
+                ui.checkbox(&mut proto.round, "круглая");
+                mark(ui, differs(&|k| format!("{}{}", k.accent, k.round)));
+            });
+            ui.end_row();
+            ui.label("Шрифт");
+            ui.horizontal(|ui| {
+                let mut own = proto.font.is_some();
+                ui.checkbox(&mut own, "свой размер");
+                if own {
+                    ui.add(egui::Slider::new(proto.font.get_or_insert(0.4), 0.1..=1.2));
+                } else {
+                    proto.font = None;
+                }
+                mark(ui, differs(&|k| format!("{:?}", k.font)));
+            });
+            ui.end_row();
+            ui.label("Значок");
+            ui.horizontal(|ui| {
+                if ui.button("задать всем…").clicked() {
+                    self.icon_picker = true;
+                }
+                if ui.button("убрать").clicked() {
+                    proto.icon = Some(String::new());
+                }
+            });
+            ui.end_row();
+        });
+        ui.checkbox(&mut proto.repeat, "Повторять, пока кнопку держат");
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Выровнять:");
+            let min_x = keys.iter().map(|k| k.at[0]).fold(f32::MAX, f32::min);
+            let min_y = keys.iter().map(|k| k.at[1]).fold(f32::MAX, f32::min);
+            let max_r = keys.iter().map(|k| k.at[0] + k.size[0]).fold(0.0, f32::max);
+            let max_b = keys.iter().map(|k| k.at[1] + k.size[1]).fold(0.0, f32::max);
+            let pressed = ["по левому краю", "по правому", "по верху", "по низу"].map(|t| ui.button(t).clicked());
+            if let Some(side) = pressed.iter().position(|&p| p) {
+                for &i in &self.selected {
+                    let k = &mut d.panel.keys[i];
+                    match side {
+                        0 => k.at[0] = min_x,
+                        1 => k.at[0] = max_r - k.size[0],
+                        2 => k.at[1] = min_y,
+                        _ => k.at[1] = max_b - k.size[1],
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.heading("Действия для всех");
+        ui.weak("Показаны действия первой выделенной кнопки. Изменённое место (например, свайп вверх) запишется во все.");
+        let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
+        egui::Grid::new("multi_slots").spacing([4.0, 4.0]).show(ui, |ui| {
+            for row in grid3 {
+                for slot in row {
+                    slot_button(ui, &proto, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                }
+                ui.end_row();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for slot in [Slot::Long, Slot::Cw, Slot::Ccw, Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
+                slot_button(ui, &proto, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+            }
+        });
+        ui.separator();
+        let slot = self.slot;
+        ui.strong(slot.title());
+        if differs(&|k| format!("{:?}", k.slot(slot))) {
+            ui.weak("У выделенных кнопок здесь разные действия.");
+        }
+        action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording);
+        // Пустая строка-заготовка в редакторе действия — не изменение: иначе стёрлись бы чужие действия.
+        if filled(proto.slot(slot)) == filled(orig.slot(slot)) {
+            *proto.slot_mut(slot) = orig.slot(slot).clone();
+        }
+
+        // Перенос изменённых полей на все выделенные кнопки.
+        if proto == orig {
+            return;
+        }
+        for &i in &self.selected {
+            let k = &mut d.panel.keys[i];
+            if proto.size != orig.size {
+                k.size = proto.size;
+            }
+            if proto.accent != orig.accent {
+                k.accent = proto.accent;
+            }
+            if proto.round != orig.round {
+                k.round = proto.round;
+            }
+            if proto.font != orig.font {
+                k.font = proto.font;
+            }
+            if proto.repeat != orig.repeat {
+                k.repeat = proto.repeat;
+            }
+            if proto.icon != orig.icon {
+                k.icon = proto.icon.clone().filter(|s| !s.is_empty());
+            }
+            for s in Slot::ALL {
+                if proto.slot(s) != orig.slot(s) {
+                    *k.slot_mut(s) = proto.slot(s).clone();
+                }
+            }
+        }
+    }
+
     fn icon_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let mut chosen = None;
@@ -939,10 +1213,13 @@ impl Editor {
             }
         });
         if let Some(c) = chosen {
-            if let (Some(i), Some(d)) = (self.selected, self.doc.as_mut())
-                && let Some(k) = d.panel.keys.get_mut(i)
-            {
-                k.icon = Some(format!("{:04X}", c as u32));
+            // Значок получают все выделенные кнопки.
+            if let Some(d) = self.doc.as_mut() {
+                for &i in &self.selected {
+                    if let Some(k) = d.panel.keys.get_mut(i) {
+                        k.icon = Some(format!("{:04X}", c as u32));
+                    }
+                }
             }
             open = false;
         }
