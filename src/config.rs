@@ -72,6 +72,10 @@ pub struct Settings {
     pub circles: bool,
     /// На сколько градусов нужно обвести, чтобы жест засчитался кругом.
     pub circle_degrees: f32,
+    /// Перетаскиваемая панель прилипает к краям экрана и других панелей.
+    pub snap: bool,
+    /// Наборы панелей: имя → id панелей.
+    pub sets: BTreeMap<String, Vec<String>>,
     /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
     pub pen_windows_gestures: bool,
     pub theme: Theme,
@@ -90,6 +94,8 @@ impl Default for Settings {
             slide_step: 0.25,
             circles: true,
             circle_degrees: 300.0,
+            snap: true,
+            sets: BTreeMap::new(),
             pen_windows_gestures: false,
             theme: Theme::default(),
         }
@@ -136,7 +142,7 @@ impl Default for Theme {
 }
 
 /// Где поставить панель при первом показе.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Place {
     #[default]
@@ -151,7 +157,7 @@ pub enum Place {
     BottomRight,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PanelDef {
     pub name: String,
     /// Размер ячейки при масштабе 100%, в точках.
@@ -167,11 +173,41 @@ pub struct PanelDef {
     pub place: Place,
     /// Своя чувствительность свайпа для этой панели (иначе — из общих настроек).
     pub swipe_distance: Option<f32>,
+    /// Показывать панель, пока активна одна из этих программ (`krita.exe`, `*photoshop*`).
+    pub apps: Vec<String>,
     pub keys: Vec<KeyDef>,
 }
 
+impl PanelDef {
+    /// Подходит ли программа (имя exe) под список `apps`. Регистр не важен, `*` — любые символы.
+    pub fn matches_app(&self, exe: &str) -> bool {
+        let exe = exe.to_lowercase();
+        self.apps.iter().any(|p| wildcard(&p.to_lowercase(), &exe))
+    }
+}
+
+/// Сравнение с шаблоном, где `*` — любая последовательность символов.
+pub fn wildcard(pattern: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == s;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !s.starts_with(first) || !s[first.len()..].ends_with(last) || s.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Слайдер: пока ведёте по клавише, действие повторяется через каждые `step` долей ячейки.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Slider {
     pub left: Vec<Action>,
     pub right: Vec<Action>,
@@ -190,7 +226,7 @@ impl Slider {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KeyDef {
     pub x: f32,
     pub y: f32,
@@ -210,9 +246,11 @@ pub struct KeyDef {
     pub round: bool,
     /// Размер шрифта в долях ячейки.
     pub font: Option<f32>,
+    /// Значок из шрифта Segoe Fluent Icons / Segoe MDL2 Assets.
+    pub icon: Option<char>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Swipe {
     pub actions: Vec<Action>,
     pub label: Option<String>,
@@ -274,6 +312,8 @@ struct PanelFile {
     #[serde(default)]
     place: Place,
     swipe_distance: Option<f32>,
+    #[serde(default)]
+    apps: Vec<String>,
     #[serde(default, rename = "key")]
     keys: Vec<KeyFile>,
 }
@@ -305,6 +345,18 @@ struct KeyFile {
     #[serde(default)]
     shape: Shape,
     font: Option<f32>,
+    icon: Option<String>,
+}
+
+/// `"E8C8"` (код значка) или сам символ.
+pub fn parse_icon(s: &str) -> Option<char> {
+    let s = s.trim();
+    let mut chars = s.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Some(c);
+    }
+    let hex = s.trim_start_matches("U+").trim_start_matches("u+").trim_start_matches("0x");
+    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
 }
 
 #[derive(Deserialize)]
@@ -432,6 +484,10 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         if k.size[0] <= 0.0 || k.size[1] <= 0.0 {
             return Err(at("size", "размер должен быть больше нуля".into()));
         }
+        let icon = match &k.icon {
+            Some(s) => Some(parse_icon(s).ok_or_else(|| at("icon", format!("«{s}»: нужен код значка, например E8C8")))?),
+            None => None,
+        };
         keys.push(KeyDef {
             x: k.at[0],
             y: k.at[1],
@@ -448,6 +504,7 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             accent: k.style == Style::Accent,
             round: k.shape == Shape::Round,
             font: k.font,
+            icon,
         });
     }
     Ok(PanelDef {
@@ -461,8 +518,15 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         visible: f.visible,
         place: f.place,
         swipe_distance: f.swipe_distance.map(|v| v.clamp(0.05, 3.0)),
+        apps: f.apps,
         keys,
     })
+}
+
+/// Разбирает текст файла панели — для проверки в редакторе.
+pub fn parse_panel(id: &str, text: &str) -> Result<PanelDef, String> {
+    let f: PanelFile = toml::from_str(text).map_err(|e| short(&e))?;
+    convert_panel(id, f)
 }
 
 // --- Загрузка ----------------------------------------------------------------------------------
@@ -555,6 +619,19 @@ pub fn ensure_defaults(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Добавляет или заменяет набор панелей в settings.toml, не трогая остальное (и комментарии).
+pub fn write_set(dir: &Path, name: &str, ids: &[String]) -> Result<(), String> {
+    let path = dir.join("settings.toml");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("settings.toml: {e}"))?;
+    if !doc.contains_key("sets") {
+        doc["sets"] = toml_edit::table();
+    }
+    let arr: toml_edit::Array = ids.iter().map(String::as_str).collect();
+    doc["sets"][name] = toml_edit::value(arr);
+    fs::write(&path, doc.to_string()).map_err(|e| format!("settings.toml: {e}"))
+}
+
 // --- Состояние окон ----------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -628,6 +705,19 @@ mod tests {
         assert!(k.swipe(Dir::E).is_none());
         // У сочетания клавиш кругового жеста по умолчанию нет.
         assert!(k.circle(true).is_none() && k.circle(false).is_none());
+    }
+
+    #[test]
+    fn write_set_keeps_comments() {
+        let dir = std::env::temp_dir().join(format!("bk-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.toml"), "# мой комментарий\nfont = \"Arial\"\n").unwrap();
+        write_set(&dir, "Набор 1", &["keyboard".into(), "base".into()]).unwrap();
+        let text = fs::read_to_string(dir.join("settings.toml")).unwrap();
+        let s: Settings = toml::from_str(&text).unwrap();
+        assert!(text.contains("# мой комментарий"));
+        assert_eq!(s.sets["Набор 1"], vec!["keyboard", "base"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

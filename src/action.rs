@@ -1,7 +1,8 @@
 //! Действия кнопок и их разбор из строк настроек.
 //!
 //! Примеры строк: `ctrl+c`, `text:вс `, `mod:shift`, `toggle:ctrl`, `hold:space`,
-//! `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`, `panels`, `lang`, `menu`, `move`.
+//! `press:shift`, `release:shift`, `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`,
+//! `set:Работа`, `panels`, `lang`, `menu`, `move`, `edit`.
 
 use crate::keys;
 
@@ -17,6 +18,9 @@ pub enum Action {
     Toggle(u16),
     /// Держать клавиши, пока кнопка нажата.
     Hold(Vec<u16>),
+    /// Нажать клавиши и не отпускать (в цепочке; отпустить — `release:`).
+    Press(Vec<u16>),
+    Release(Vec<u16>),
     Wait(u32),
     /// Выполнить командную строку.
     Run(String),
@@ -26,6 +30,10 @@ pub enum Action {
     /// Заменить эту панель другой на том же месте.
     Switch(String),
     HideSelf,
+    /// Показать набор панелей из настроек, остальные незакреплённые спрятать.
+    Set(String),
+    /// Открыть редактор этой панели.
+    Edit,
     /// Показать или спрятать все незакреплённые панели.
     TogglePanels,
     /// Следующий язык ввода в активном окне.
@@ -53,6 +61,10 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("mod", a) => Action::Sticky(one_key(&need(a)?)?),
         ("toggle", a) => Action::Toggle(one_key(&need(a)?)?),
         ("hold", a) => Action::Hold(combo(&need(a)?)?),
+        ("press", a) => Action::Press(combo(&need(a)?)?),
+        ("release", a) => Action::Release(combo(&need(a)?)?),
+        ("set", a) => Action::Set(need(a)?),
+        ("edit", None) => Action::Edit,
         ("wait", a) => Action::Wait(need(a)?.parse().map_err(|_| format!("«{s}»: пауза задаётся в миллисекундах"))?),
         ("run", a) => Action::Run(need(a)?),
         ("panel", a) => Action::PanelToggle(need(a)?),

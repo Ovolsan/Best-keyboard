@@ -1,0 +1,1556 @@
+//! Визуальный редактор панелей и настроек — отдельное окно (egui), запускается той же
+//! программой с ключом `--edit`. Правки сохраняются сами через долю секунды, а основная
+//! программа сразу перерисовывает настоящую панель на экране.
+
+mod doc;
+
+use crate::config::{self, Color, Settings};
+use crate::action::{self, Action};
+use crate::{autostart, import, keys, winutil};
+use doc::{Act, EdKey, EdPanel, PLACES, PanelDoc, Slot};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Vec2,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use toml_edit::DocumentMut;
+
+const TITLE: &str = "Best keyboard — редактор";
+const SAVE_DELAY: Duration = Duration::from_millis(350);
+const UNDO_MERGE: Duration = Duration::from_millis(800);
+
+pub struct Options {
+    pub dir: PathBuf,
+    pub panel: Option<String>,
+    pub key: Option<usize>,
+    pub settings: bool,
+}
+
+pub fn run(opts: Options) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::core::{HSTRING, w};
+    unsafe {
+        // Один редактор на всех: второй запуск просто выводит первый на передний план.
+        let _guard = CreateMutexW(None, false, w!("Local\\BestKeyboard.Editor")).map_err(|e| e.to_string())?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(None, &HSTRING::from(TITLE)) {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
+            return Ok(());
+        }
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([1180.0, 780.0]).with_min_inner_size([820.0, 520.0]),
+            ..Default::default()
+        };
+        eframe::run_native(
+            TITLE,
+            options,
+            Box::new(move |cc| {
+                let glyphs = setup_fonts(&cc.egui_ctx);
+                Ok(Box::new(Editor::new(opts, glyphs)))
+            }),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Шрифты Windows: Segoe UI для текста, символы, и шрифт значков. Возвращает список значков.
+fn setup_fonts(ctx: &egui::Context) -> Vec<char> {
+    let fonts = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    let mut defs = FontDefinitions::default();
+    let mut add = |name: &str, file: &str, family: FontFamily, first: bool| -> Option<Vec<u8>> {
+        let bytes = std::fs::read(fonts.join(file)).ok()?;
+        defs.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes.clone())));
+        let list = defs.families.entry(family).or_default();
+        if first { list.insert(0, name.into()) } else { list.push(name.into()) }
+        Some(bytes)
+    };
+    add("segoe", "segoeui.ttf", FontFamily::Proportional, true);
+    add("symbols", "seguisym.ttf", FontFamily::Proportional, false);
+    add("emoji", "seguiemj.ttf", FontFamily::Proportional, false);
+    let icons = add("icons", "SegoeIcons.ttf", FontFamily::Name("icons".into()), true)
+        .or_else(|| add("icons", "segmdl2.ttf", FontFamily::Name("icons".into()), true));
+    // Значки нужны и в подписях кнопок на холсте.
+    if icons.is_some() {
+        defs.families.entry(FontFamily::Proportional).or_default().push("icons".into());
+    }
+    ctx.set_fonts(defs);
+    let mut glyphs = Vec::new();
+    if let Some(bytes) = icons
+        && let Ok(face) = ttf_parser::Face::parse(&bytes, 0)
+    {
+        glyphs = (0xE700..=0xF8FFu32).filter_map(char::from_u32).filter(|&c| face.glyph_index(c).is_some()).collect();
+    }
+    glyphs
+}
+
+fn icon_family() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+fn color32(c: Color) -> Color32 {
+    Color32::from_rgba_unmultiplied((c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8, (c.a * 255.0) as u8)
+}
+
+fn hex(c: Color32) -> String {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") }
+}
+
+// --- Состояние редактора ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Panels,
+    Settings,
+    Sets,
+}
+
+enum Drag {
+    /// Сдвиг считается от точки захвата и округляется до шага сетки: кнопка не «прыгает».
+    Move { i: usize, grab: Vec2, from: [f32; 2] },
+    Resize { i: usize },
+}
+
+struct Editor {
+    dir: PathBuf,
+    tab: Tab,
+    panel_list: Vec<(String, String)>,
+    doc: Option<PanelDoc>,
+    selected: Option<usize>,
+    slot: Slot,
+    grid: f32,
+    drag: Option<Drag>,
+    // Отмена: тексты файла до изменений.
+    undo: Vec<String>,
+    redo: Vec<String>,
+    last_push: Instant,
+    last_panel: Option<EdPanel>,
+    last_text: String,
+    dirty_at: Option<Instant>,
+    status: String,
+    error: Option<String>,
+    warnings: Vec<String>,
+    recording: Option<usize>,
+    icon_picker: bool,
+    icon_filter: String,
+    glyphs: Vec<char>,
+    apps: Vec<String>,
+    new_app: String,
+    confirm_delete: bool,
+    settings: SettingsDoc,
+    autostart: Option<bool>,
+}
+
+impl Editor {
+    fn new(opts: Options, glyphs: Vec<char>) -> Editor {
+        let _ = config::ensure_defaults(&opts.dir);
+        let mut ed = Editor {
+            settings: SettingsDoc::load(&opts.dir),
+            dir: opts.dir,
+            tab: if opts.settings { Tab::Settings } else { Tab::Panels },
+            panel_list: Vec::new(),
+            doc: None,
+            selected: None,
+            slot: Slot::Tap,
+            grid: 0.25,
+            drag: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_push: Instant::now(),
+            last_panel: None,
+            last_text: String::new(),
+            dirty_at: None,
+            status: String::new(),
+            error: None,
+            warnings: Vec::new(),
+            recording: None,
+            icon_picker: false,
+            icon_filter: String::new(),
+            glyphs,
+            apps: Vec::new(),
+            new_app: String::new(),
+            confirm_delete: false,
+            autostart: None,
+        };
+        ed.refresh_list();
+        let first = opts.panel.or_else(|| ed.panel_list.first().map(|(id, _)| id.clone()));
+        if let Some(id) = first {
+            ed.open(&id);
+            ed.selected = opts.key.filter(|&k| ed.doc.as_ref().is_some_and(|d| k < d.panel.keys.len()));
+        }
+        ed
+    }
+
+    fn panels_dir(&self) -> PathBuf {
+        self.dir.join("panels")
+    }
+
+    fn refresh_list(&mut self) {
+        let mut list: Vec<(String, String)> = std::fs::read_dir(self.panels_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml")))
+                    .filter_map(|p| {
+                        let id = p.file_stem()?.to_string_lossy().into_owned();
+                        let name = PanelDoc::load(&id, p.clone()).map(|d| d.panel.name).unwrap_or_else(|_| id.clone());
+                        Some((id, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by_key(|(_, name)| name.to_lowercase());
+        self.panel_list = list;
+    }
+
+    fn open(&mut self, id: &str) {
+        self.flush();
+        let path = self.panels_dir().join(format!("{id}.toml"));
+        match PanelDoc::load(id, path) {
+            Ok(mut d) => {
+                self.last_text = d.render();
+                self.last_panel = Some(d.panel.clone());
+                self.doc = Some(d);
+                self.error = None;
+                self.status = String::new();
+            }
+            Err(e) => {
+                self.doc = None;
+                self.error = Some(format!("{id}.toml: {e}"));
+            }
+        }
+        self.selected = None;
+        self.slot = Slot::Tap;
+        self.undo.clear();
+        self.redo.clear();
+        self.recording = None;
+        self.dirty_at = None;
+    }
+
+    /// Новая панель с одной кнопкой; сразу видна на экране.
+    fn create_panel(&mut self) {
+        let n = (1..).find(|n| !self.panels_dir().join(format!("panel-{n}.toml")).exists()).unwrap_or(1);
+        let id = format!("panel-{n}");
+        let text = format!(
+            "name = {}\nunit = 44\nvisible = true\nplace = \"center\"\n\n[[key]]\nat = [0, 0]\ntap = \"enter\"\n",
+            import::quote(&format!("Новая панель {n}"))
+        );
+        match std::fs::write(self.panels_dir().join(format!("{id}.toml")), text) {
+            Ok(()) => {
+                self.refresh_list();
+                self.open(&id);
+                self.status = "Панель создана и показана на экране".into();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn import(&mut self) {
+        let Some(path) = open_file_dialog() else { return };
+        match import::from_file(&path) {
+            Ok(imp) => {
+                let id = (1..)
+                    .map(|n| if n == 1 { imp.id.clone() } else { format!("{}-{n}", imp.id) })
+                    .find(|id| !self.panels_dir().join(format!("{id}.toml")).exists())
+                    .unwrap_or_default();
+                let text = imp.text.replace("\nplace =", "\nvisible = true\nplace =");
+                if let Err(e) = config::parse_panel(&id, &text) {
+                    self.error = Some(format!("Импорт не удался: {e}"));
+                    return;
+                }
+                match std::fs::write(self.panels_dir().join(format!("{id}.toml")), text) {
+                    Ok(()) => {
+                        self.refresh_list();
+                        self.open(&id);
+                        self.warnings = imp.warnings;
+                        self.status = format!("Импортировано из {}", path.display());
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Удаление — переименование в `.toml.deleted`: файл можно вернуть, программа его не читает.
+    fn delete_panel(&mut self) {
+        let Some(d) = self.doc.take() else { return };
+        let to = d.path.with_extension("toml.deleted");
+        match std::fs::rename(&d.path, &to) {
+            Ok(()) => {
+                self.status = format!("Панель удалена (файл сохранён как {})", to.display());
+                self.dirty_at = None;
+                self.refresh_list();
+                if let Some(id) = self.panel_list.first().map(|(id, _)| id.clone()) {
+                    self.open(&id);
+                }
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.doc = Some(d);
+            }
+        }
+    }
+
+    /// Отслеживает изменения модели: снимок для отмены и отложенное сохранение.
+    fn track(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        if self.last_panel.as_ref() == Some(&d.panel) {
+            return;
+        }
+        if self.last_push.elapsed() > UNDO_MERGE {
+            self.undo.push(self.last_text.clone());
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+            self.last_push = Instant::now();
+        }
+        self.redo.clear();
+        self.last_text = d.render();
+        self.last_panel = Some(d.panel.clone());
+        self.dirty_at = Some(Instant::now());
+    }
+
+    fn restore(&mut self, text: String) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let (id, path) = (d.id.clone(), d.path.clone());
+        if let Ok(mut nd) = PanelDoc::parse(&id, path, &text) {
+            self.last_text = nd.render();
+            self.last_panel = Some(nd.panel.clone());
+            if self.selected.is_some_and(|i| i >= nd.panel.keys.len()) {
+                self.selected = None;
+            }
+            self.doc = Some(nd);
+            self.dirty_at = Some(Instant::now());
+            self.last_push = Instant::now() - UNDO_MERGE * 2;
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(t) = self.undo.pop() {
+            self.redo.push(self.last_text.clone());
+            self.restore(t);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(t) = self.redo.pop() {
+            self.undo.push(self.last_text.clone());
+            self.restore(t);
+        }
+    }
+
+    /// Записывает файл, если он проверку прошёл. Иначе файл на диске остаётся прежним.
+    fn flush(&mut self) {
+        if self.dirty_at.take().is_none() {
+            return;
+        }
+        let Some(d) = self.doc.as_ref() else { return };
+        match config::parse_panel(&d.id, &self.last_text) {
+            Ok(_) => match std::fs::write(&d.path, &self.last_text) {
+                Ok(()) => {
+                    self.error = None;
+                    self.status = "Сохранено — панель на экране обновлена".into();
+                }
+                Err(e) => self.error = Some(format!("Не сохранилось: {e}")),
+            },
+            Err(e) => self.error = Some(format!("Не сохранено, исправьте: {e}")),
+        }
+        if let Some((_, name)) = self.panel_list.iter_mut().find(|(id, _)| *id == d.id) {
+            name.clone_from(&d.panel.name);
+        }
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.flush();
+        self.settings.flush();
+    }
+}
+
+impl eframe::App for Editor {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.shortcuts(&ctx);
+
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Panels, RichText::new("Панели").size(16.0));
+                ui.selectable_value(&mut self.tab, Tab::Settings, RichText::new("Настройки").size(16.0));
+                ui.selectable_value(&mut self.tab, Tab::Sets, RichText::new("Наборы и автозапуск").size(16.0));
+                ui.separator();
+                if let Some(e) = &self.error {
+                    ui.colored_label(Color32::from_rgb(255, 120, 100), e);
+                } else if let Some(e) = &self.settings.error {
+                    ui.colored_label(Color32::from_rgb(255, 120, 100), e);
+                } else {
+                    ui.weak(&self.status);
+                }
+            });
+        });
+
+        match self.tab {
+            Tab::Panels => self.panels_tab(ui),
+            Tab::Settings => self.settings.ui(ui),
+            Tab::Sets => self.sets_tab(ui),
+        }
+        if self.icon_picker {
+            self.icon_window(&ctx);
+        }
+
+        self.track();
+        self.settings.track();
+        if self.dirty_at.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
+            self.flush();
+        }
+        if self.settings.dirty_at.is_some_and(|t| t.elapsed() >= SAVE_DELAY) {
+            self.settings.flush();
+        }
+        if self.dirty_at.is_some() || self.settings.dirty_at.is_some() {
+            ctx.request_repaint_after(SAVE_DELAY);
+        }
+    }
+}
+
+// --- Вкладка «Панели» --------------------------------------------------------------------------
+
+impl Editor {
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Panels || self.recording.is_some() {
+            return;
+        }
+        let typing = ctx.text_edit_focused();
+        let (undo, redo, del, dup, arrows) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            // В русской раскладке «логическая» клавиша — «я», поэтому смотрим и на физическую.
+            let key_pressed = |k: Key| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key, physical_key, pressed: true, .. } if *key == k || *physical_key == Some(k))
+                })
+            };
+            let arrows = [
+                (Key::ArrowLeft, -1.0, 0.0),
+                (Key::ArrowRight, 1.0, 0.0),
+                (Key::ArrowUp, 0.0, -1.0),
+                (Key::ArrowDown, 0.0, 1.0),
+            ]
+            .iter()
+            .filter(|(k, _, _)| key_pressed(*k))
+            .map(|(_, x, y)| (*x, *y))
+            .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+            (
+                cmd && key_pressed(Key::Z) && !i.modifiers.shift,
+                cmd && (key_pressed(Key::Y) || (key_pressed(Key::Z) && i.modifiers.shift)),
+                key_pressed(Key::Delete),
+                cmd && key_pressed(Key::D),
+                arrows,
+            )
+        });
+        if typing {
+            return;
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        let (Some(i), Some(d)) = (self.selected, self.doc.as_mut()) else { return };
+        if del {
+            d.remove_key(i);
+            self.selected = None;
+        } else if dup {
+            self.selected = Some(d.duplicate_key(i));
+        } else if arrows != (0.0, 0.0) {
+            let k = &mut d.panel.keys[i];
+            k.at[0] = (k.at[0] + arrows.0 * self.grid).max(0.0);
+            k.at[1] = (k.at[1] + arrows.1 * self.grid).max(0.0);
+        }
+    }
+
+    fn panels_tab(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("panel_bar").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let current = self.doc.as_ref().map(|d| d.panel.name.clone()).unwrap_or_else(|| "—".into());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("panel").width(220.0).selected_text(current).show_ui(ui, |ui| {
+                    for (id, name) in &self.panel_list {
+                        let on = self.doc.as_ref().is_some_and(|d| &d.id == id);
+                        if ui.selectable_label(on, format!("{name}  ({id})")).clicked() {
+                            pick = Some(id.clone());
+                        }
+                    }
+                });
+                if let Some(id) = pick {
+                    self.open(&id);
+                }
+                if ui.button("+ Новая панель").clicked() {
+                    self.create_panel();
+                }
+                if ui.button("Импорт…").on_hover_text("Раскладка TabletFriend (.yaml) или клавиатура Comfort Keys (.txt)").clicked() {
+                    self.import();
+                }
+                if self.doc.is_some() && ui.button("Удалить панель").clicked() {
+                    self.confirm_delete = true;
+                }
+                ui.separator();
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("↶ Отменить")).on_hover_text("Ctrl+Z").clicked() {
+                    self.undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("↷ Вернуть")).on_hover_text("Ctrl+Y").clicked() {
+                    self.redo();
+                }
+                ui.separator();
+                ui.label("Шаг сетки:");
+                egui::ComboBox::from_id_salt("grid").width(70.0).selected_text(format!("{}", self.grid)).show_ui(ui, |ui| {
+                    for g in [1.0, 0.5, 0.25, 0.05] {
+                        ui.selectable_value(&mut self.grid, g, format!("{g}"));
+                    }
+                });
+            });
+            if !self.warnings.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(Color32::from_rgb(240, 200, 90), format!("При импорте пропущено: {}", self.warnings.join("; ")));
+                    if ui.small_button("✕").clicked() {
+                        self.warnings.clear();
+                    }
+                });
+            }
+        });
+
+        if self.confirm_delete {
+            let name = self.doc.as_ref().map(|d| d.panel.name.clone()).unwrap_or_default();
+            let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ui.ctx(), |ui| {
+                ui.heading("Удалить панель?");
+                ui.label(format!("«{name}» исчезнет с экрана. Файл останется в папке panels с расширением .deleted."));
+                ui.horizontal(|ui| {
+                    if ui.button("Удалить").clicked() {
+                        self.delete_panel();
+                        self.confirm_delete = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_delete = false;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_delete = false;
+            }
+        }
+
+        if self.doc.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.label("Панель не выбрана. Создайте новую или импортируйте раскладку.");
+            });
+            return;
+        }
+
+        egui::Panel::right("props").default_size(400.0).min_size(330.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.selected.is_some() {
+                    self.key_props(ui);
+                } else {
+                    self.panel_props(ui);
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.weak("Тащите кнопку — переставить, уголок справа внизу — размер. Двойной щелчок по пустому месту — новая кнопка. Del — удалить, Ctrl+D — копия, стрелки — сдвиг.");
+            self.canvas(ui);
+        });
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let theme = self.settings.values.theme.clone();
+        let grid = self.grid;
+        let Some(d) = self.doc.as_mut() else { return };
+        // Копия для рисования и попадания: сами кнопки меняются ниже, по ходу перетаскивания.
+        let keys = &d.panel.keys.clone();
+        let cols = keys.iter().map(|k| k.at[0] + k.size[0]).fold(4.0f32, f32::max) + 1.0;
+        let rows = keys.iter().map(|k| k.at[1] + k.size[1]).fold(2.0f32, f32::max) + 1.0;
+        let avail = ui.available_size();
+        let cell = (avail.x / cols).min(avail.y / rows).clamp(14.0, 90.0);
+        let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let origin = rect.min + Vec2::splat(8.0);
+        let painter = ui.painter_at(rect);
+        let to_screen = |x: f32, y: f32| origin + Vec2::new(x * cell, y * cell);
+        let key_rect = |k: &EdKey| Rect::from_min_max(to_screen(k.at[0], k.at[1]), to_screen(k.at[0] + k.size[0], k.at[1] + k.size[1])).shrink(1.5);
+        let handle = |r: Rect| Rect::from_center_size(r.right_bottom(), Vec2::splat(12.0));
+
+        // Сетка и фон панели.
+        let used = Rect::from_min_max(origin, to_screen(cols - 1.0, rows - 1.0));
+        painter.rect_filled(used.expand(4.0), CornerRadius::same(8), color32(theme.background));
+        let dot = Color32::from_white_alpha(30);
+        let mut gy = 0.0;
+        while gy <= rows {
+            let mut gx = 0.0;
+            while gx <= cols {
+                painter.circle_filled(to_screen(gx, gy), 1.0, dot);
+                gx += grid.max(0.25);
+            }
+            gy += grid.max(0.25);
+        }
+
+        for (i, k) in keys.iter().enumerate() {
+            let r = key_rect(k);
+            let fill = if k.accent { theme.key_accent } else { theme.key };
+            let radius = (theme.radius * cell).clamp(0.0, 255.0) as u8;
+            if k.round {
+                painter.circle_filled(r.center(), r.width().min(r.height()) / 2.0, color32(fill));
+            } else {
+                painter.rect_filled(r, CornerRadius::same(radius), color32(fill));
+            }
+            let text = color32(theme.text);
+            let main = k.label.clone().unwrap_or_else(|| short(&k.slot(Slot::Tap).steps));
+            if let Some(icon) = k.icon.as_deref().and_then(config::parse_icon) {
+                painter.text(r.center(), Align2::CENTER_CENTER, icon, FontId::new(cell * 0.42, icon_family()), text);
+                if k.label.is_some() {
+                    painter.text(r.center_bottom() - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &main, FontId::proportional(cell * 0.2), text);
+                }
+            } else {
+                painter.text(r.center(), Align2::CENTER_CENTER, &main, FontId::proportional((cell * 0.34).min(r.height() * 0.5)), text);
+            }
+            let hint = color32(theme.hint);
+            for slot in [Slot::N, Slot::NE, Slot::E, Slot::SE, Slot::S, Slot::SW, Slot::W, Slot::NW] {
+                let a = k.slot(slot);
+                if a.is_empty() {
+                    continue;
+                }
+                let t = a.label.clone().unwrap_or_else(|| short(&a.steps));
+                let (anchor, pos) = slot_anchor(slot, r.shrink(3.0));
+                painter.text(pos, anchor, t, FontId::proportional(cell * 0.2), hint);
+            }
+            if self.selected == Some(i) {
+                painter.rect_stroke(r.expand(2.0), CornerRadius::same(radius), Stroke::new(2.0, Color32::from_rgb(255, 200, 60)), StrokeKind::Outside);
+                painter.rect_filled(handle(r), CornerRadius::same(2), Color32::from_rgb(255, 200, 60));
+            }
+        }
+
+        let cell_of = |p: Pos2| (p - origin) / cell;
+        let snap = |v: f32| (v / grid).round() * grid;
+        let hit = |p: Pos2| keys.iter().enumerate().rev().find(|(_, k)| key_rect(k).contains(p)).map(|(i, _)| i);
+
+        if resp.drag_started()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.drag = match self.selected {
+                Some(i) if i < keys.len() && handle(key_rect(&keys[i])).contains(p) => Some(Drag::Resize { i }),
+                _ => hit(p).map(|i| Drag::Move { i, grab: cell_of(p), from: keys[i].at }),
+            };
+            if let Some(Drag::Move { i, .. }) = self.drag {
+                self.selected = Some(i);
+            }
+        }
+        if resp.dragged()
+            && let (Some(p), Some(drag)) = (resp.interact_pointer_pos(), &self.drag)
+        {
+            let c = cell_of(p);
+            match *drag {
+                Drag::Move { i, grab, from } => {
+                    let k = &mut d.panel.keys[i];
+                    k.at = [(from[0] + snap(c.x - grab.x)).max(0.0), (from[1] + snap(c.y - grab.y)).max(0.0)];
+                }
+                Drag::Resize { i } => {
+                    let k = &mut d.panel.keys[i];
+                    k.size = [snap(c.x - k.at[0]).max(grid.max(0.25)), snap(c.y - k.at[1]).max(grid.max(0.25))];
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag = None;
+        }
+        if resp.double_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+            && hit(p).is_none()
+        {
+            let c = cell_of(p);
+            let key = EdKey { at: [(c.x - 0.5).max(0.0).floor(), (c.y - 0.5).max(0.0).floor()], ..EdKey::default() };
+            self.selected = Some(d.add_key(key));
+            self.slot = Slot::Tap;
+        } else if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.selected = hit(p);
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+    }
+
+    fn panel_props(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let p = &mut d.panel;
+        ui.heading("Панель");
+        ui.weak(format!("Файл: panels\\{}.toml. Выберите кнопку на холсте, чтобы настроить её.", d.id));
+        ui.add_space(6.0);
+        egui::Grid::new("panel_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Название");
+            ui.text_edit_singleline(&mut p.name);
+            ui.end_row();
+            ui.label("Размер клетки");
+            ui.add(egui::DragValue::new(&mut p.unit).range(12.0..=200.0).speed(0.5).suffix(" т."));
+            ui.end_row();
+            ui.label("Зазор между кнопками");
+            ui.add(egui::DragValue::new(&mut p.gap).range(0.0..=30.0).speed(0.2));
+            ui.end_row();
+            ui.label("Поля");
+            ui.add(egui::DragValue::new(&mut p.padding).range(0.0..=40.0).speed(0.2));
+            ui.end_row();
+            ui.label("Непрозрачность");
+            ui.add(egui::Slider::new(&mut p.opacity, 0.1..=1.0));
+            ui.end_row();
+            ui.label("Место при первом показе");
+            let current = PLACES.iter().find(|(k, _)| *k == p.place).map(|(_, v)| *v).unwrap_or("по центру");
+            egui::ComboBox::from_id_salt("place").selected_text(current).show_ui(ui, |ui| {
+                for (k, v) in PLACES {
+                    ui.selectable_value(&mut p.place, k.to_string(), v);
+                }
+            });
+            ui.end_row();
+        });
+        ui.checkbox(&mut p.background, "Фон под кнопками");
+        ui.checkbox(&mut p.pinned, "Закреплена: не прятать кнопкой «показать/спрятать панели»");
+        ui.checkbox(&mut p.visible, "Показывать при первом запуске");
+        let mut own = p.swipe_distance.is_some();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut own, "Своя чувствительность свайпа");
+            if own {
+                let v = p.swipe_distance.get_or_insert(0.4);
+                ui.add(egui::Slider::new(v, 0.1..=1.5).text("клетки"));
+            }
+        });
+        if !own {
+            p.swipe_distance = None;
+        }
+
+        ui.add_space(10.0);
+        ui.heading("Показывать с программами");
+        ui.weak("Панель сама появится, когда активна одна из программ, и спрячется, когда вы перейдёте в другую. Можно писать с *: *photoshop*");
+        let mut remove = None;
+        for (i, app) in p.apps.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(app);
+                if ui.small_button("✕").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            p.apps.remove(i);
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text("krita.exe").desired_width(150.0));
+            if ui.button("Добавить").clicked() && !self.new_app.trim().is_empty() {
+                p.apps.push(self.new_app.trim().to_lowercase());
+                self.new_app.clear();
+            }
+            let resp = egui::ComboBox::from_id_salt("running").selected_text("Запущенные ▾").show_ui(ui, |ui| {
+                for a in &self.apps {
+                    if ui.selectable_label(false, a).clicked() && !p.apps.contains(a) {
+                        p.apps.push(a.clone());
+                    }
+                }
+            });
+            if resp.response.clicked() {
+                self.apps = winutil::running_apps();
+            }
+        });
+    }
+
+    fn key_props(&mut self, ui: &mut egui::Ui) {
+        let Some(i) = self.selected else { return };
+        let grid = self.grid;
+        let Some(d) = self.doc.as_mut() else { return };
+        if i >= d.panel.keys.len() {
+            self.selected = None;
+            return;
+        }
+        let mut action = None;
+        ui.horizontal(|ui| {
+            if ui.button("← Панель").clicked() {
+                action = Some("back");
+            }
+            ui.heading(format!("Кнопка №{}", i + 1));
+            if ui.button("Копия").on_hover_text("Ctrl+D").clicked() {
+                action = Some("dup");
+            }
+            if ui.button("Удалить").on_hover_text("Del").clicked() {
+                action = Some("del");
+            }
+        });
+        match action {
+            Some("back") => {
+                self.selected = None;
+                return;
+            }
+            Some("dup") => {
+                self.selected = Some(d.duplicate_key(i));
+                return;
+            }
+            Some("del") => {
+                d.remove_key(i);
+                self.selected = None;
+                return;
+            }
+            _ => {}
+        }
+        let k = &mut d.panel.keys[i];
+        egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Подпись");
+            let mut label = k.label.clone().unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(180.0));
+            k.label = (!label.is_empty()).then_some(label);
+            ui.end_row();
+            ui.label("Значок");
+            ui.horizontal(|ui| {
+                let glyph = k.icon.as_deref().and_then(config::parse_icon);
+                let text = glyph.map(|c| RichText::new(c.to_string()).family(icon_family()).size(20.0)).unwrap_or_else(|| RichText::new("выбрать…"));
+                if ui.button(text).clicked() {
+                    self.icon_picker = true;
+                }
+                if k.icon.is_some() && ui.small_button("✕").clicked() {
+                    k.icon = None;
+                }
+            });
+            ui.end_row();
+            ui.label("Место (столбец, строка)");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut k.at[0]).range(0.0..=100.0).speed(grid * 0.2));
+                ui.add(egui::DragValue::new(&mut k.at[1]).range(0.0..=100.0).speed(grid * 0.2));
+            });
+            ui.end_row();
+            ui.label("Размер");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut k.size[0]).range(0.1..=40.0).speed(grid * 0.2));
+                ui.add(egui::DragValue::new(&mut k.size[1]).range(0.1..=40.0).speed(grid * 0.2));
+            });
+            ui.end_row();
+            ui.label("Вид");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut k.accent, "другой цвет");
+                ui.checkbox(&mut k.round, "круглая");
+            });
+            ui.end_row();
+            ui.label("Шрифт");
+            ui.horizontal(|ui| {
+                let mut own = k.font.is_some();
+                ui.checkbox(&mut own, "свой размер");
+                if own {
+                    ui.add(egui::Slider::new(k.font.get_or_insert(0.4), 0.1..=1.2));
+                } else {
+                    k.font = None;
+                }
+            });
+            ui.end_row();
+        });
+        ui.checkbox(&mut k.repeat, "Повторять, пока кнопку держат (вместо долгого нажатия)");
+
+        ui.add_space(8.0);
+        ui.heading("Действия");
+        ui.weak("Центр — нажатие, по краям — свайпы в эту сторону.");
+        let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
+        egui::Grid::new("slots").spacing([4.0, 4.0]).show(ui, |ui| {
+            for row in grid3 {
+                for slot in row {
+                    slot_button(ui, k, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                }
+                ui.end_row();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for slot in [Slot::Long, Slot::Cw, Slot::Ccw] {
+                slot_button(ui, k, slot, &mut self.slot, Vec2::new(108.0, 28.0));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for slot in [Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
+                slot_button(ui, k, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+            }
+        });
+        if k.has_slider() {
+            ui.horizontal(|ui| {
+                let mut own = k.slide_step.is_some();
+                ui.checkbox(&mut own, "Свой шаг слайдера");
+                if own {
+                    ui.add(egui::Slider::new(k.slide_step.get_or_insert(0.25), 0.05..=1.0).text("клетки"));
+                } else {
+                    k.slide_step = None;
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        let slot = self.slot;
+        ui.strong(slot.title());
+        match slot {
+            Slot::Cw => {
+                ui.weak("Пусто — у буквы или цифры это она же с Shift (заглавная).");
+            }
+            Slot::Long if k.repeat => {
+                ui.colored_label(Color32::from_rgb(240, 200, 90), "Включён повтор при удержании — долгое нажатие не сработает.");
+            }
+            _ => {}
+        }
+        action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording);
+    }
+
+    fn icon_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new("Значок").open(&mut open).default_width(520.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Код:");
+                ui.add(egui::TextEdit::singleline(&mut self.icon_filter).hint_text("E8C8").desired_width(80.0));
+            });
+            ui.label("Часто нужные:");
+            ui.horizontal_wrapped(|ui| {
+                for (code, name) in POPULAR_ICONS {
+                    let c = char::from_u32(*code).unwrap_or(' ');
+                    if ui.button(RichText::new(c.to_string()).family(icon_family()).size(22.0)).on_hover_text(*name).clicked() {
+                        chosen = Some(c);
+                    }
+                }
+            });
+            ui.separator();
+            let filter = self.icon_filter.trim().to_uppercase();
+            let list: Vec<char> = self.glyphs.iter().copied().filter(|c| filter.is_empty() || format!("{:04X}", *c as u32).contains(&filter)).collect();
+            let per_row = 12;
+            let rows = list.len().div_ceil(per_row);
+            egui::ScrollArea::vertical().max_height(380.0).show_rows(ui, 36.0, rows, |ui, range| {
+                for r in range {
+                    ui.horizontal(|ui| {
+                        for c in list.iter().skip(r * per_row).take(per_row) {
+                            let b = egui::Button::new(RichText::new(c.to_string()).family(icon_family()).size(22.0)).min_size(Vec2::splat(36.0));
+                            if ui.add(b).on_hover_text(format!("{:04X}", *c as u32)).clicked() {
+                                chosen = Some(*c);
+                            }
+                        }
+                    });
+                }
+            });
+            if self.glyphs.is_empty() {
+                ui.weak("Шрифт значков Windows не найден.");
+            }
+        });
+        if let Some(c) = chosen {
+            if let (Some(i), Some(d)) = (self.selected, self.doc.as_mut())
+                && let Some(k) = d.panel.keys.get_mut(i)
+            {
+                k.icon = Some(format!("{:04X}", c as u32));
+            }
+            open = false;
+        }
+        self.icon_picker = open;
+    }
+
+    fn sets_tab(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Автозапуск");
+            let on = *self.autostart.get_or_insert_with(autostart::enabled);
+            let mut want = on;
+            ui.checkbox(&mut want, "Запускать Best keyboard при входе в Windows (через планировщик задач, без запроса UAC)");
+            if want != on {
+                let res = if want {
+                    std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| autostart::enable(&exe, &self.dir))
+                } else {
+                    autostart::disable()
+                };
+                match res {
+                    Ok(()) => self.autostart = Some(want),
+                    Err(e) => self.error = Some(format!("Автозапуск: {e}")),
+                }
+            }
+            ui.add_space(12.0);
+            ui.heading("Наборы панелей");
+            ui.weak("Набор показывает отмеченные панели и прячет остальные (кроме закреплённых). Включается из меню «Наборы» или кнопкой с действием set:Имя.");
+            ui.add_space(6.0);
+            self.settings.sets_ui(ui, &self.panel_list);
+        });
+    }
+}
+
+/// Кнопка места действия в сетке 3×3: подпись — само действие.
+fn slot_button(ui: &mut egui::Ui, k: &EdKey, slot: Slot, current: &mut Slot, size: Vec2) {
+    let a = k.slot(slot);
+    let arrow = match slot {
+        Slot::Tap => "●",
+        Slot::Long => "⏱",
+        Slot::Cw => "↻",
+        Slot::Ccw => "↺",
+        Slot::SlideLeft => "◂",
+        Slot::SlideRight => "▸",
+        Slot::SlideUp => "▴",
+        Slot::SlideDown => "▾",
+        _ => "",
+    };
+    let body = if a.is_empty() { "—".to_string() } else { a.label.clone().unwrap_or_else(|| short(&a.steps)) };
+    let text = if arrow.is_empty() { body } else { format!("{arrow} {body}") };
+    let mut rich = RichText::new(text);
+    if a.is_empty() {
+        rich = rich.weak();
+    }
+    let b = egui::Button::new(rich).selected(*current == slot).min_size(size);
+    if ui.add(b).on_hover_text(slot.title()).clicked() {
+        *current = slot;
+    }
+}
+
+/// Редактор цепочки шагов одного действия.
+fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut Option<usize>) {
+    if a.steps.is_empty() {
+        a.steps.push(String::new());
+    }
+    // Запись сочетания: следующая нажатая комбинация попадает в шаг.
+    if let Some(n) = *recording {
+        let combo = ui.ctx().input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => {
+                    let key = physical_key.unwrap_or(*key);
+                    if key == Key::Escape && !modifiers.any() {
+                        return Some(None);
+                    }
+                    key_name(key).map(|name| {
+                        let mut parts = Vec::new();
+                        if modifiers.ctrl {
+                            parts.push("ctrl");
+                        }
+                        if modifiers.shift {
+                            parts.push("shift");
+                        }
+                        if modifiers.alt {
+                            parts.push("alt");
+                        }
+                        parts.push(name);
+                        Some(parts.join("+"))
+                    })
+                }
+                _ => None,
+            })
+        });
+        match combo {
+            Some(Some(c)) => {
+                if let Some(s) = a.steps.get_mut(n) {
+                    *s = c;
+                }
+                *recording = None;
+            }
+            Some(None) => *recording = None,
+            None => {}
+        }
+    }
+    let mut remove = None;
+    for (n, step) in a.steps.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let rec = *recording == Some(n);
+            let edit = egui::TextEdit::singleline(step).desired_width(190.0).hint_text("ctrl+c, text:привет, panel:numpad");
+            ui.add_enabled(!rec, edit);
+            let trimmed = step.trim();
+            if !trimmed.is_empty() {
+                match action::parse(trimmed) {
+                    Ok(_) => ui.colored_label(Color32::from_rgb(110, 200, 120), "✔"),
+                    Err(e) => ui.colored_label(Color32::from_rgb(255, 120, 100), "⚠").on_hover_text(e),
+                };
+            }
+            let rec_text = if rec { "Нажмите сочетание…" } else { "⏺" };
+            if ui.selectable_label(rec, rec_text).on_hover_text("Записать сочетание клавиш (Esc — отмена)").clicked() {
+                *recording = if rec { None } else { Some(n) };
+                ui.memory_mut(|m| m.stop_text_input());
+            }
+            if ui.small_button("✕").on_hover_text("Убрать шаг").clicked() {
+                remove = Some(n);
+            }
+        });
+    }
+    if let Some(n) = remove {
+        a.steps.remove(n);
+        *recording = None;
+    }
+    ui.horizontal(|ui| {
+        if ui.button("+ шаг").on_hover_text("Цепочка: шаги выполняются по очереди").clicked() {
+            a.steps.push(String::new());
+        }
+        ui.menu_button("Шаблоны ▾", |ui| {
+            for (text, hint) in TEMPLATES {
+                if ui.button(*hint).clicked() {
+                    match a.steps.iter_mut().rev().find(|s| s.trim().is_empty()) {
+                        Some(s) => *s = text.to_string(),
+                        None => a.steps.push(text.to_string()),
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    if labeled {
+        ui.horizontal(|ui| {
+            ui.label("Подпись в углу:");
+            let mut label = a.label.clone().unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(120.0));
+            a.label = (!label.is_empty()).then_some(label);
+        });
+    }
+    ui.add_space(4.0);
+    ui.collapsing("Что можно написать", |ui| {
+        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\npanels, lang, menu, move, hide, edit — служебные");
+    });
+}
+
+const TEMPLATES: &[(&str, &str)] = &[
+    ("text:", "Напечатать текст"),
+    ("mod:shift", "Модификатор на одно нажатие"),
+    ("toggle:ctrl", "Держать до повторного касания"),
+    ("hold:space", "Держать, пока кнопку держат"),
+    ("panel:", "Показать или спрятать панель"),
+    ("switch:", "Заменить панель другой"),
+    ("set:", "Включить набор панелей"),
+    ("run:", "Запустить программу или команду"),
+    ("wait:200", "Пауза"),
+    ("lang", "Сменить язык"),
+    ("panels", "Спрятать / вернуть панели"),
+    ("menu", "Меню программы"),
+    ("move", "Перетаскивать панель (для долгого)"),
+    ("edit", "Открыть редактор этой панели"),
+];
+
+const POPULAR_ICONS: &[(u32, &str)] = &[
+    (0xE8C8, "Копировать"),
+    (0xE77F, "Вставить"),
+    (0xE8C6, "Вырезать"),
+    (0xE8B3, "Выделить всё"),
+    (0xE7A7, "Отменить"),
+    (0xE7A6, "Повторить"),
+    (0xE74E, "Сохранить"),
+    (0xE74D, "Удалить"),
+    (0xE721, "Поиск"),
+    (0xE8A3, "Увеличить"),
+    (0xE71F, "Уменьшить"),
+    (0xE70F, "Карандаш"),
+    (0xE771, "Кисть"),
+    (0xE75C, "Ластик"),
+    (0xE7AD, "Повернуть"),
+    (0xE7A8, "Обрезать"),
+    (0xE8DD, "Жирный"),
+    (0xE8DB, "Курсив"),
+    (0xE8DC, "Подчёркнутый"),
+    (0xE710, "Добавить"),
+    (0xE738, "Убрать"),
+    (0xE8FB, "Готово"),
+    (0xE711, "Отмена"),
+    (0xE72B, "Назад"),
+    (0xE72A, "Вперёд"),
+    (0xE70E, "Вверх"),
+    (0xE70D, "Вниз"),
+    (0xE72C, "Обновить"),
+    (0xE768, "Играть"),
+    (0xE769, "Пауза"),
+    (0xE892, "Предыдущий"),
+    (0xE893, "Следующий"),
+    (0xE767, "Громкость"),
+    (0xE74F, "Без звука"),
+    (0xE765, "Клавиатура"),
+    (0xE713, "Настройки"),
+    (0xE80F, "Домой"),
+    (0xE715, "Почта"),
+    (0xE71B, "Ссылка"),
+    (0xE8B7, "Папка"),
+    (0xE8EF, "Калькулятор"),
+    (0xE722, "Камера"),
+    (0xE749, "Печать"),
+    (0xE718, "Закрепить"),
+    (0xE72E, "Замок"),
+];
+
+/// Короткая подпись действия для холста и кнопок — как на настоящей панели (буквы латиницей).
+fn short(steps: &[String]) -> String {
+    let Some(first) = steps.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else { return String::new() };
+    let s = pretty(first);
+    let more = if steps.iter().filter(|s| !s.trim().is_empty()).count() > 1 { " …" } else { "" };
+    let s: String = s.chars().take(14).collect();
+    format!("{s}{more}")
+}
+
+fn pretty(step: &str) -> String {
+    let one = |vk: u16| {
+        let l = keys::latin_label(vk);
+        if l == "Space" { "␣".to_string() } else { l }
+    };
+    let combo = |vks: &[u16]| -> String {
+        if let [vk] = vks {
+            return one(*vk);
+        }
+        let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
+        let prefix: String = mods.iter().map(|&m| keys::short_modifier(m)).collect();
+        format!("{prefix}{}", rest.iter().map(|&k| one(k)).collect::<Vec<_>>().join("+"))
+    };
+    match action::parse(step) {
+        Ok(Action::Keys(v) | Action::Hold(v) | Action::Press(v) | Action::Release(v)) => combo(&v),
+        Ok(Action::Sticky(vk) | Action::Toggle(vk)) => one(vk),
+        Ok(Action::Text(t)) => format!("«{}»", t.trim()),
+        Ok(Action::NextLanguage) => "Язык".into(),
+        Ok(Action::TogglePanels) => "⌨".into(),
+        Ok(Action::Menu) => "☰".into(),
+        Ok(Action::Move) => "✥".into(),
+        Ok(Action::HideSelf) => "✕".into(),
+        Ok(Action::Edit) => "✎".into(),
+        Ok(Action::Quit) => "⏻".into(),
+        Ok(Action::Wait(ms)) => format!("⏱{ms}"),
+        Ok(Action::Run(c)) => format!("▶ {c}"),
+        Ok(Action::PanelToggle(id) | Action::PanelShow(id) | Action::PanelHide(id) | Action::Switch(id) | Action::Set(id)) => id,
+        Err(_) => step.to_string(),
+    }
+}
+
+/// Где на кнопке подпись свайпа.
+fn slot_anchor(slot: Slot, r: Rect) -> (Align2, Pos2) {
+    match slot {
+        Slot::N => (Align2::CENTER_TOP, r.center_top()),
+        Slot::NE => (Align2::RIGHT_TOP, r.right_top()),
+        Slot::E => (Align2::RIGHT_CENTER, r.right_center()),
+        Slot::SE => (Align2::RIGHT_BOTTOM, r.right_bottom()),
+        Slot::S => (Align2::CENTER_BOTTOM, r.center_bottom()),
+        Slot::SW => (Align2::LEFT_BOTTOM, r.left_bottom()),
+        Slot::W => (Align2::LEFT_CENTER, r.left_center()),
+        _ => (Align2::LEFT_TOP, r.left_top()),
+    }
+}
+
+/// Клавиша egui → имя в настройках.
+fn key_name(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::ArrowDown => "down",
+        Key::ArrowLeft => "left",
+        Key::ArrowRight => "right",
+        Key::ArrowUp => "up",
+        Key::Escape => "esc",
+        Key::Tab => "tab",
+        Key::Backspace => "backspace",
+        Key::Enter => "enter",
+        Key::Space => "space",
+        Key::Insert => "insert",
+        Key::Delete => "delete",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::PageUp => "pgup",
+        Key::PageDown => "pgdn",
+        Key::Comma => ",",
+        Key::Minus => "-",
+        Key::Period => ".",
+        Key::Equals | Key::Plus => "=",
+        Key::Semicolon => ";",
+        Key::Backslash => "\\",
+        Key::Slash => "/",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Backtick => "`",
+        Key::Quote => "'",
+        Key::MediaPlayPause => "play",
+        Key::MediaTrackNext => "next",
+        Key::MediaTrackPrevious => "prev",
+        Key::AudioVolumeMute => "mute",
+        Key::AudioVolumeDown => "voldown",
+        Key::AudioVolumeUp => "volup",
+        k => {
+            let name = k.name();
+            let ok = (name.len() == 1 && name.chars().all(|c| c.is_ascii_alphanumeric()))
+                || (name.starts_with('F') && name[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)));
+            if !ok {
+                return None;
+            }
+            return Some(match name {
+                "F1" => "f1",
+                "F2" => "f2",
+                "F3" => "f3",
+                "F4" => "f4",
+                "F5" => "f5",
+                "F6" => "f6",
+                "F7" => "f7",
+                "F8" => "f8",
+                "F9" => "f9",
+                "F10" => "f10",
+                "F11" => "f11",
+                "F12" => "f12",
+                "F13" => "f13",
+                "F14" => "f14",
+                "F15" => "f15",
+                "F16" => "f16",
+                "F17" => "f17",
+                "F18" => "f18",
+                "F19" => "f19",
+                "F20" => "f20",
+                "F21" => "f21",
+                "F22" => "f22",
+                "F23" => "f23",
+                "F24" => "f24",
+                // Буквы и цифры: в файле — строчными.
+                n => LOWER.iter().find(|(u, _)| *u == n).map(|(_, l)| *l).unwrap_or("?"),
+            });
+        }
+    })
+}
+
+const LOWER: &[(&str, &str)] = &[
+    ("A", "a"), ("B", "b"), ("C", "c"), ("D", "d"), ("E", "e"), ("F", "f"), ("G", "g"), ("H", "h"), ("I", "i"),
+    ("J", "j"), ("K", "k"), ("L", "l"), ("M", "m"), ("N", "n"), ("O", "o"), ("P", "p"), ("Q", "q"), ("R", "r"),
+    ("S", "s"), ("T", "t"), ("U", "u"), ("V", "v"), ("W", "w"), ("X", "x"), ("Y", "y"), ("Z", "z"), ("0", "0"),
+    ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"),
+];
+
+/// Стандартное окно Windows «Открыть файл».
+fn open_file_dialog() -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::core::w;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let filters = [
+            COMDLG_FILTERSPEC { pszName: w!("Раскладки TabletFriend и Comfort Keys"), pszSpec: w!("*.yaml;*.yml;*.txt") },
+            COMDLG_FILTERSPEC { pszName: w!("Все файлы"), pszSpec: w!("*.*") },
+        ];
+        dlg.SetFileTypes(&filters).ok()?;
+        let _ = dlg.SetTitle(w!("Импорт раскладки"));
+        dlg.Show(None).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(PathBuf::from)
+    }
+}
+
+// --- Настройки ---------------------------------------------------------------------------------
+
+/// settings.toml: значения для виджетов и сам документ, чтобы сохранять комментарии.
+struct SettingsDoc {
+    path: PathBuf,
+    doc: DocumentMut,
+    values: Settings,
+    last: Option<String>,
+    dirty_at: Option<Instant>,
+    error: Option<String>,
+    sets: Vec<(String, Vec<String>)>,
+    new_set: String,
+}
+
+impl SettingsDoc {
+    fn load(dir: &Path) -> SettingsDoc {
+        let path = dir.join("settings.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let (doc, values, error) = match (text.parse::<DocumentMut>(), toml::from_str::<Settings>(&text)) {
+            (Ok(doc), Ok(values)) => (doc, values, None),
+            (Ok(doc), Err(e)) => (doc, Settings::default(), Some(format!("settings.toml: {e}"))),
+            (Err(e), _) => (DocumentMut::new(), Settings::default(), Some(format!("settings.toml: {e}"))),
+        };
+        let sets = values.sets.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut s = SettingsDoc { path, doc, values, last: None, dirty_at: None, error, sets, new_set: String::new() };
+        s.last = Some(s.render());
+        s
+    }
+
+    fn render(&mut self) -> String {
+        let v = &self.values;
+        let d = &mut self.doc;
+        d["font"] = toml_edit::value(v.font.as_str());
+        d["bold"] = toml_edit::value(v.bold);
+        let nums: [(&str, f64); 7] = [
+            ("swipe_distance", v.swipe_distance as f64),
+            ("swipe_distance_touch", v.swipe_distance_touch as f64),
+            ("long_press_ms", v.long_press_ms as f64),
+            ("repeat_interval_ms", v.repeat_interval_ms as f64),
+            ("double_tap_ms", v.double_tap_ms as f64),
+            ("slide_step", v.slide_step as f64),
+            ("circle_degrees", v.circle_degrees as f64),
+        ];
+        for (k, n) in nums {
+            let r = (n * 100.0).round() / 100.0;
+            d[k] = if r.fract() == 0.0 { toml_edit::value(r as i64) } else { toml_edit::value(r) };
+        }
+        d["circles"] = toml_edit::value(v.circles);
+        d["snap"] = toml_edit::value(v.snap);
+        d["pen_windows_gestures"] = toml_edit::value(v.pen_windows_gestures);
+        if !d.contains_key("theme") {
+            d["theme"] = toml_edit::table();
+        }
+        let t = &v.theme;
+        let colors = [
+            ("background", t.background),
+            ("key", t.key),
+            ("key_accent", t.key_accent),
+            ("key_hover", t.key_hover),
+            ("key_pressed", t.key_pressed),
+            ("key_latched", t.key_latched),
+            ("key_locked", t.key_locked),
+            ("text", t.text),
+            ("text_pressed", t.text_pressed),
+            ("hint", t.hint),
+            ("hint_active", t.hint_active),
+            ("border", t.border),
+        ];
+        for (k, c) in colors {
+            d["theme"][k] = toml_edit::value(hex(color32(c)));
+        }
+        d["theme"]["radius"] = toml_edit::value(((t.radius as f64) * 100.0).round() / 100.0);
+        // Наборы: таблица целиком из списка в редакторе.
+        let mut sets = toml_edit::Table::new();
+        for (name, ids) in &self.sets {
+            if !name.trim().is_empty() {
+                sets[name.trim()] = toml_edit::value(ids.iter().map(String::as_str).collect::<toml_edit::Array>());
+            }
+        }
+        if sets.is_empty() {
+            d.remove("sets");
+        } else {
+            d["sets"] = toml_edit::Item::Table(sets);
+        }
+        d.to_string()
+    }
+
+    fn track(&mut self) {
+        let text = self.render();
+        if self.last.as_ref() != Some(&text) {
+            self.last = Some(text);
+            self.dirty_at = Some(Instant::now());
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.dirty_at.take().is_none() {
+            return;
+        }
+        let Some(text) = self.last.clone() else { return };
+        match toml::from_str::<Settings>(&text) {
+            Ok(_) => match std::fs::write(&self.path, &text) {
+                Ok(()) => self.error = None,
+                Err(e) => self.error = Some(format!("settings.toml: {e}")),
+            },
+            Err(e) => self.error = Some(format!("settings.toml не сохранён: {e}")),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let v = &mut self.values;
+                ui.heading("Жесты");
+                egui::Grid::new("gestures").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("Свайп пером или мышью: провести на");
+                    ui.add(egui::Slider::new(&mut v.swipe_distance, 0.1..=1.5).text("клетки"));
+                    ui.end_row();
+                    ui.label("Свайп пальцем: провести на");
+                    ui.add(egui::Slider::new(&mut v.swipe_distance_touch, 0.1..=1.5).text("клетки"));
+                    ui.end_row();
+                    ui.label("Долгое нажатие через");
+                    ui.add(egui::Slider::new(&mut v.long_press_ms, 150..=1500).suffix(" мс"));
+                    ui.end_row();
+                    ui.label("Автоповтор: пауза между повторами");
+                    ui.add(egui::Slider::new(&mut v.repeat_interval_ms, 10..=300).suffix(" мс"));
+                    ui.end_row();
+                    ui.label("Двойное касание Shift/Ctrl (фиксация)");
+                    ui.add(egui::Slider::new(&mut v.double_tap_ms, 150..=800).suffix(" мс"));
+                    ui.end_row();
+                    ui.label("Шаг слайдера");
+                    ui.add(egui::Slider::new(&mut v.slide_step, 0.05..=1.0).text("клетки"));
+                    ui.end_row();
+                    ui.label("Круговые жесты");
+                    ui.checkbox(&mut v.circles, "включены");
+                    ui.end_row();
+                    ui.label("Круг засчитывается от");
+                    ui.add(egui::Slider::new(&mut v.circle_degrees, 180.0..=540.0).suffix("°"));
+                    ui.end_row();
+                    ui.label("Перетаскивание панелей");
+                    ui.checkbox(&mut v.snap, "прилипать к краям экрана и других панелей");
+                    ui.end_row();
+                    ui.label("Жесты пера Windows на панелях");
+                    ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
+                    ui.end_row();
+                });
+                ui.add_space(12.0);
+                ui.heading("Вид");
+                egui::Grid::new("look").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("Шрифт подписей");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut v.font);
+                        egui::ComboBox::from_id_salt("fonts").selected_text("▾").width(30.0).show_ui(ui, |ui| {
+                            for f in ["Segoe UI", "Comfortaa", "Arial", "Calibri", "Consolas", "Verdana", "Tahoma"] {
+                                ui.selectable_value(&mut v.font, f.to_string(), f);
+                            }
+                        });
+                        ui.checkbox(&mut v.bold, "жирный");
+                    });
+                    ui.end_row();
+                    ui.label("Скругление кнопок");
+                    ui.add(egui::Slider::new(&mut v.theme.radius, 0.0..=0.5));
+                    ui.end_row();
+                    let t = &mut v.theme;
+                    let colors: [(&str, &mut Color); 12] = [
+                        ("Фон панели", &mut t.background),
+                        ("Кнопка", &mut t.key),
+                        ("Кнопка другого цвета", &mut t.key_accent),
+                        ("Под пером (наведение)", &mut t.key_hover),
+                        ("Нажатая", &mut t.key_pressed),
+                        ("Модификатор на одно нажатие", &mut t.key_latched),
+                        ("Зафиксированный модификатор", &mut t.key_locked),
+                        ("Текст", &mut t.text),
+                        ("Текст нажатой", &mut t.text_pressed),
+                        ("Подписи свайпов", &mut t.hint),
+                        ("Выбранный свайп", &mut t.hint_active),
+                        ("Рамка при перетаскивании", &mut t.border),
+                    ];
+                    for (name, c) in colors {
+                        ui.label(name);
+                        let mut c32 = color32(*c);
+                        if ui.color_edit_button_srgba(&mut c32).changed() {
+                            *c = Color::parse(&hex(c32)).unwrap_or(*c);
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.weak("Изменения применяются сразу ко всем панелям.");
+            });
+        });
+    }
+
+    fn sets_ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)]) {
+        let mut remove = None;
+        for (n, (name, ids)) in self.sets.iter_mut().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Название:");
+                    ui.text_edit_singleline(name);
+                    if ui.small_button("Удалить набор").clicked() {
+                        remove = Some(n);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (id, pname) in panels {
+                        let mut on = ids.contains(id);
+                        if ui.checkbox(&mut on, pname).changed() {
+                            if on {
+                                ids.push(id.clone());
+                            } else {
+                                ids.retain(|x| x != id);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(n) = remove {
+            self.sets.remove(n);
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_set).hint_text("Работа").desired_width(160.0));
+            if ui.button("+ Новый набор").clicked() && !self.new_set.trim().is_empty() {
+                self.sets.push((self.new_set.trim().to_string(), Vec::new()));
+                self.new_set.clear();
+            }
+        });
+    }
+}

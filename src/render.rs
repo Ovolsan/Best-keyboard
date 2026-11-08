@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, ULW_ALPHA, UpdateLayeredWindow};
-use windows::core::{HSTRING, Result, w};
+use windows::core::{BOOL, HSTRING, Result, w};
 use windows_numerics::Vector2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -57,23 +57,28 @@ fn color(c: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
-type FormatKey = (u32, bool, Align, Align, bool);
+type FormatKey = (u32, bool, Align, Align, bool, bool);
 
 /// Общие фабрики Direct2D/DirectWrite и кэш текстовых форматов.
 pub struct Gfx {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     font: RefCell<HSTRING>,
+    /// Шрифт значков: Segoe Fluent Icons (Windows 11) или Segoe MDL2 Assets (Windows 10).
+    icon_font: HSTRING,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
 }
 
 impl Gfx {
     pub fn new(font: &str) -> Result<Gfx> {
         unsafe {
+            let dwrite = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
+            let icon_font = HSTRING::from(if has_family(&dwrite, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" });
             Ok(Gfx {
                 factory: D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
-                dwrite: DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?,
+                dwrite,
                 font: RefCell::new(HSTRING::from(font)),
+                icon_font,
                 formats: RefCell::default(),
             })
         }
@@ -84,15 +89,16 @@ impl Gfx {
         self.formats.borrow_mut().clear();
     }
 
-    fn format(&self, size: f32, bold: bool, h: Align, v: Align, wrap: bool) -> Result<IDWriteTextFormat> {
-        let key = ((size * 4.0).round() as u32, bold, h, v, wrap);
+    fn format(&self, size: f32, bold: bool, h: Align, v: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 4.0).round() as u32, bold, h, v, wrap, icon);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Ok(f.clone());
         }
         let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
         let f = unsafe {
+            let family = if icon { self.icon_font.clone() } else { self.font.borrow().clone() };
             let f = self.dwrite.CreateTextFormat(
-                &*self.font.borrow(),
+                &family,
                 None::<&IDWriteFontCollection>,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -137,6 +143,21 @@ pub struct TextStyle {
     pub color: Color,
     pub max_w: f32,
     pub max_h: f32,
+    /// Рисовать шрифтом значков.
+    pub icon: bool,
+}
+
+/// Есть ли в системе семейство шрифтов.
+fn has_family(dwrite: &IDWriteFactory, name: &str) -> bool {
+    unsafe {
+        let mut fonts = None;
+        if dwrite.GetSystemFontCollection(&mut fonts, false).is_err() {
+            return false;
+        }
+        let Some(fonts) = fonts else { return false };
+        let (mut index, mut exists) = (0u32, BOOL(0));
+        fonts.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_ok() && exists.as_bool()
+    }
 }
 
 /// Растр в памяти, в который рисует Direct2D, и вывод его в окно.
@@ -307,11 +328,11 @@ impl Painter<'_> {
         }
         let wrap = s.contains(' ') || s.contains('\n');
         let wide: Vec<u16> = s.encode_utf16().collect();
-        let Ok(mut format) = self.gfx.format(t.size, t.bold, t.h, t.v, wrap) else { return };
+        let Ok(mut format) = self.gfx.format(t.size, t.bold, t.h, t.v, wrap, t.icon) else { return };
         if let Some((w, h)) = self.gfx.measure(&wide, &format, t.max_w) {
             let k = (t.max_w / w).min(t.max_h / h);
             if k < 1.0 {
-                let Ok(f) = self.gfx.format(t.size * k * 0.97, t.bold, t.h, t.v, wrap) else { return };
+                let Ok(f) = self.gfx.format(t.size * k * 0.97, t.bold, t.h, t.v, wrap, t.icon) else { return };
                 format = f;
             }
         }

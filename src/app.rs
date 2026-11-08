@@ -5,6 +5,8 @@
 //! сообщение уходит обработчику по умолчанию.
 
 use crate::action::Action;
+use crate::autostart;
+use crate::winutil;
 use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
 use crate::gesture;
 use crate::input;
@@ -13,14 +15,16 @@ use crate::panel::{Kind, ModState, Panel, Phase, Touch, View};
 use crate::render::{Gfx, Surface};
 use crate::tray::Tray;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::DataExchange::GlobalAddAtomW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
@@ -45,9 +49,19 @@ const TIMER_SEQ: usize = 3;
 const TIMER_TOUCH: usize = 0x1000;
 
 const CMD_PANEL: usize = 1000;
+const CMD_SET: usize = 2000;
+const CMD_EDIT_HERE: usize = 800;
+const CMD_BIGGER: usize = 801;
+const CMD_SMALLER: usize = 802;
+const CMD_SCALE_RESET: usize = 803;
+const CMD_HIDE_HERE: usize = 804;
 const CMD_GROUP: usize = 900;
 const CMD_RELOAD: usize = 901;
 const CMD_FOLDER: usize = 902;
+const CMD_EDITOR: usize = 903;
+const CMD_SETTINGS: usize = 904;
+const CMD_AUTOSTART: usize = 905;
+const CMD_SAVE_SET: usize = 906;
 const CMD_QUIT: usize = 999;
 
 const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
@@ -160,6 +174,9 @@ struct Deferred {
 
 enum MenuItem {
     Cmd(usize, String, bool),
+    /// Неактивная строка-заголовок.
+    Title(String),
+    Sub(String, Vec<MenuItem>),
     Separator,
 }
 
@@ -180,6 +197,12 @@ struct App {
     deferred: Vec<Deferred>,
     fingerprint: Vec<(PathBuf, Option<SystemTime>)>,
     closed: bool,
+    /// Панели, которые показаны автоматически по активной программе (их и прятать автоматически).
+    auto_shown: HashSet<String>,
+    /// Окно, которое было активным при прошлой проверке.
+    last_fg: HWND,
+    /// Для какой панели и кнопки открыто меню.
+    menu_ctx: Option<(usize, Option<usize>)>,
 }
 
 impl App {
@@ -211,6 +234,9 @@ impl App {
             labels: Labels::read(None, pid, false),
             deferred: Vec::new(),
             closed: false,
+            auto_shown: HashSet::new(),
+            last_fg: HWND::default(),
+            menu_ctx: None,
         };
         app.build_panels(loaded.panels, &mut errors);
         app.report(&errors, false);
@@ -220,7 +246,8 @@ impl App {
     fn start(&mut self) {
         unsafe {
             SetTimer(Some(self.main), TIMER_POLL, 250, None);
-            SetTimer(Some(self.main), TIMER_RELOAD, 1000, None);
+            // Часто: редактор сохраняет правки, и панель на экране должна обновляться почти сразу.
+            SetTimer(Some(self.main), TIMER_RELOAD, 400, None);
         }
     }
 
@@ -235,7 +262,7 @@ impl App {
     // --- Панели ------------------------------------------------------------------------------
 
     fn build_panels(&mut self, defs: Vec<(String, PanelDef)>, errors: &mut Vec<String>) {
-        self.names = defs.iter().map(|(id, d)| (id.clone(), d.name.clone())).collect();
+        self.names.extend(defs.iter().map(|(id, d)| (id.clone(), d.name.clone())));
         for (id, def) in defs {
             match self.create_panel(id.clone(), def) {
                 Ok(p) => self.panels.push(p),
@@ -313,13 +340,17 @@ impl App {
     }
 
     fn set_visible(&mut self, i: usize, visible: bool) {
+        // Показали или спрятали вручную — автопоказ по программе этой панелью больше не управляет.
+        self.auto_shown.remove(&self.panels[i].id);
         if visible { self.show(i) } else { self.hide(i) }
         self.save();
     }
 
     fn remember(&mut self, i: usize) {
         let p = &self.panels[i];
-        let s = PanelState { x: p.pos.0, y: p.pos.1, visible: p.visible, scale: p.scale };
+        // Панель, показанная из-за активной программы, при следующем запуске сама не открывается.
+        let visible = p.visible && !self.auto_shown.contains(&p.id);
+        let s = PanelState { x: p.pos.0, y: p.pos.1, visible, scale: p.scale };
         self.state.panels.insert(p.id.clone(), s);
     }
 
@@ -422,10 +453,10 @@ impl App {
 
     fn pointer_down(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
         if flags & PF_SECONDBUTTON != 0 {
-            // Правая кнопка мыши или кнопка на пере — меню.
-            unsafe {
-                let _ = PostMessageW(Some(self.main), WM_APP_MENU, WPARAM(0), LPARAM(0));
-            }
+            // Правая кнопка мыши или кнопка на пере — меню этой панели и кнопки под ней.
+            let p = &self.panels[i];
+            let key = p.key_at(x - p.pos.0, y - p.pos.1);
+            self.post_menu(Some(i), key);
             return;
         }
         let kind = pointer_kind(id);
@@ -497,13 +528,10 @@ impl App {
                 _ => distance,
             };
         let mut changed = false;
-        let mut dragged = false;
+        let mut drag_to = None;
         let mut slid: Vec<Vec<Action>> = Vec::new();
         match t.phase {
-            Phase::Dragging => {
-                p.pos = (t.origin.0 + dx as i32, t.origin.1 + dy as i32);
-                dragged = true;
-            }
+            Phase::Dragging => drag_to = Some((t.origin.0 + dx as i32, t.origin.1 + dy as i32)),
             Phase::Pressed | Phase::Swiping | Phase::Circled(_) => {
                 let Some(k) = t.key else { return };
                 let def = &p.def.keys[k];
@@ -561,7 +589,10 @@ impl App {
             }
             t.slide = Some((horizontal, anchor));
         }
-        if dragged {
+        if let Some(pos) = drag_to {
+            let pos = self.snapped(i, pos);
+            let p = &mut self.panels[i];
+            p.pos = pos;
             move_window(p);
         }
         for actions in &slid {
@@ -779,9 +810,11 @@ impl App {
                     let _ = PostMessageW(Some(fg), WM_INPUTLANGCHANGEREQUEST, WPARAM(INPUTLANGCHANGE_FORWARD), LPARAM(HKL_NEXT));
                 }
             },
-            Action::Menu => unsafe {
-                let _ = PostMessageW(Some(self.main), WM_APP_MENU, WPARAM(0), LPARAM(0));
-            },
+            Action::Menu => self.post_menu(Some(from), None),
+            Action::Press(vks) => vks.iter().for_each(|&vk| input::press(vk)),
+            Action::Release(vks) => vks.iter().for_each(|&vk| input::release(vk)),
+            Action::Set(name) => self.apply_set(name),
+            Action::Edit => self.open_editor(Some(from), None, false),
             Action::Quit => unsafe {
                 let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
@@ -881,6 +914,7 @@ impl App {
         if dirty {
             self.render_all();
         }
+        self.check_foreground();
     }
 
     fn run_deferred(&mut self) {
@@ -899,45 +933,279 @@ impl App {
         }
     }
 
-    /// Перечитывает настройки и пересоздаёт панели, сохраняя их положение.
+    /// Перечитывает настройки. Окна панелей не пересоздаются: изменённые панели просто
+    /// перерисовываются на месте, новые появляются, удалённые закрываются. Так редактор
+    /// показывает правки на настоящей панели без мигания.
     fn reload(&mut self, manual: bool) {
         self.fingerprint = config::fingerprint(&self.dir);
         let loaded = config::load(&self.dir);
-        for i in 0..self.panels.len() {
-            self.cancel_touches(i);
-            self.remember(i);
+        let mut errors = loaded.errors;
+        let font_changed = loaded.settings.font != self.settings.font;
+        let pen_changed = loaded.settings.pen_windows_gestures != self.settings.pen_windows_gestures;
+        self.settings = loaded.settings;
+        if font_changed {
+            self.gfx.set_font(&self.settings.font);
         }
-        self.save();
-        for p in self.panels.drain(..) {
+        PEN_GESTURES_OFF.store(!self.settings.pen_windows_gestures, Ordering::Relaxed);
+
+        // Панели, файлы которых исчезли или сломались (тогда оставляем как было, ошибка уже в списке).
+        let broken: HashSet<String> = errors.iter().filter_map(|e| e.split_once(".toml:").map(|(id, _)| id.to_string())).collect();
+        let ids: HashSet<&String> = loaded.panels.iter().map(|(id, _)| id).collect();
+        let gone: Vec<usize> = (0..self.panels.len())
+            .filter(|&i| !ids.contains(&self.panels[i].id) && !broken.contains(&self.panels[i].id))
+            .rev()
+            .collect();
+        for i in gone {
+            self.cancel_touches(i);
+            let p = self.panels.remove(i);
+            self.auto_shown.remove(&p.id);
             unsafe {
                 let _ = DestroyWindow(p.hwnd);
             }
         }
-        self.deferred.clear();
-        self.settings = loaded.settings;
-        self.gfx.set_font(&self.settings.font);
-        PEN_GESTURES_OFF.store(!self.settings.pen_windows_gestures, Ordering::Relaxed);
-        let mut errors = loaded.errors;
-        self.build_panels(loaded.panels, &mut errors);
+        self.deferred.retain(|d| ids.contains(&d.panel));
+
+        let mut new = Vec::new();
+        for (id, def) in loaded.panels {
+            self.names.insert(id.clone(), def.name.clone());
+            match self.find(&id) {
+                Some(i) if self.panels[i].def != def => {
+                    self.cancel_touches(i);
+                    self.panels[i].def = def;
+                    self.panels[i].hover = None;
+                }
+                Some(_) => {}
+                None => new.push((id, def)),
+            }
+        }
+        if pen_changed && !self.settings.pen_windows_gestures {
+            self.panels.iter().for_each(|p| quiet_pen(p.hwnd));
+        }
+        self.build_panels(new, &mut errors);
+        self.render_all();
         self.report(&errors, manual);
+    }
+
+    // --- Наборы, масштаб, редактор, автопоказ ------------------------------------------------
+
+    /// Показывает панели набора, остальные незакреплённые прячет.
+    fn apply_set(&mut self, name: &str) {
+        let Some(ids) = self.settings.sets.get(name).cloned() else {
+            self.tray.notify("Нет такого набора", &format!("Набор «{name}» не найден в settings.toml"), true);
+            return;
+        };
+        for i in 0..self.panels.len() {
+            if self.panels[i].def.pinned {
+                continue;
+            }
+            let want = ids.contains(&self.panels[i].id);
+            if want != self.panels[i].visible {
+                if want { self.show(i) } else { self.hide(i) }
+            }
+            self.auto_shown.remove(&self.panels[i].id);
+        }
+        self.save();
+        self.render_all();
+    }
+
+    /// Запоминает открытые сейчас панели как новый набор в settings.toml.
+    fn save_current_set(&mut self) {
+        let ids: Vec<String> = self.panels.iter().filter(|p| p.visible && !p.def.pinned).map(|p| p.id.clone()).collect();
+        let name = (1..).map(|n| format!("Набор {n}")).find(|n| !self.settings.sets.contains_key(n)).unwrap_or_default();
+        match config::write_set(&self.dir, &name, &ids) {
+            Ok(()) => {
+                self.settings.sets.insert(name.clone(), ids);
+                self.tray.notify("Набор сохранён", &format!("«{name}» — переименовать можно в редакторе"), false);
+            }
+            Err(e) => self.tray.notify("Набор не сохранён", &e, true),
+        }
+    }
+
+    /// Масштаб панели: `factor` > 1 — крупнее; `None` — обычный размер.
+    fn scale_panel(&mut self, i: usize, factor: Option<f32>) {
+        let p = &mut self.panels[i];
+        let (w, h) = p.size();
+        p.scale = factor.map(|f| (p.scale * f).clamp(0.4, 3.0)).unwrap_or(1.0);
+        // Масштаб от центра, чтобы панель не «уезжала».
+        let (nw, nh) = p.size();
+        p.pos = (p.pos.0 + (w - nw) / 2, p.pos.1 + (h - nh) / 2);
+        move_window(p);
+        self.render(i);
+        self.remember(i);
+        self.save();
+    }
+
+    /// Запускает редактор отдельным процессом: в основной программе остаётся только лёгкая часть.
+    fn open_editor(&self, panel: Option<usize>, key: Option<usize>, settings: bool) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--edit").arg("--config").arg(&self.dir);
+        if let Some(i) = panel {
+            cmd.arg("--panel").arg(&self.panels[i].id);
+        }
+        if let Some(k) = key {
+            cmd.arg("--key").arg(k.to_string());
+        }
+        if settings {
+            cmd.arg("--settings");
+        }
+        if let Err(e) = cmd.spawn() {
+            self.tray.notify("Редактор не запустился", &e.to_string(), true);
+        }
+    }
+
+    fn toggle_autostart(&self) {
+        let res = if autostart::enabled() {
+            autostart::disable().map(|_| "Автозапуск выключен")
+        } else {
+            match std::env::current_exe() {
+                Ok(exe) => autostart::enable(&exe, &self.dir).map(|_| "Программа будет запускаться при входе в Windows"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        match res {
+            Ok(msg) => self.tray.notify("Best keyboard", msg, false),
+            Err(e) => self.tray.notify("Автозапуск не изменился", &e, true),
+        }
+    }
+
+    /// Показывает панели, привязанные к активной программе, и прячет показанные так раньше.
+    fn check_foreground(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == self.last_fg || fg.is_invalid() {
+            return;
+        }
+        self.last_fg = fg;
+        let pid = winutil::pid_of_window(fg);
+        // Свои окна (меню, редактор) и окна оболочки не считаются сменой программы.
+        if pid == self.pid || winutil::is_shell_window(fg) || !self.panels.iter().any(|p| !p.def.apps.is_empty()) {
+            return;
+        }
+        let exe = winutil::exe_of_pid(pid).unwrap_or_default();
+        if exe.eq_ignore_ascii_case("best-keyboard.exe") || exe.eq_ignore_ascii_case("BestKeyboard.exe") {
+            return;
+        }
+        let mut changed = false;
+        for i in 0..self.panels.len() {
+            let p = &self.panels[i];
+            if p.def.apps.is_empty() {
+                continue;
+            }
+            let id = p.id.clone();
+            if p.def.matches_app(&exe) {
+                if !p.visible {
+                    self.auto_shown.insert(id);
+                    self.show(i);
+                    changed = true;
+                }
+            } else if self.auto_shown.remove(&id) && p.visible {
+                self.hide(i);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+            self.render_all();
+        }
+    }
+
+    /// Прилипание при перетаскивании: к краям рабочей области экрана и к соседним панелям.
+    fn snapped(&self, i: usize, pos: (i32, i32)) -> (i32, i32) {
+        if !self.settings.snap {
+            return pos;
+        }
+        let p = &self.panels[i];
+        let (w, h) = p.size();
+        let dist = (12.0 * p.dpi as f32 / 96.0) as i32;
+        let center = POINT { x: pos.0 + w / 2, y: pos.1 + h / 2 };
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetMonitorInfoW(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &mut mi);
+        }
+        let wa = mi.rcWork;
+        let mut xs = vec![wa.left, wa.right - w];
+        let mut ys = vec![wa.top, wa.bottom - h];
+        for (j, o) in self.panels.iter().enumerate() {
+            if j == i || !o.visible {
+                continue;
+            }
+            let (ow, oh) = o.size();
+            let (l, t, r, b) = (o.pos.0, o.pos.1, o.pos.0 + ow, o.pos.1 + oh);
+            // Вплотную снаружи и вровень по краю.
+            xs.extend([l - w, r, l, r - w]);
+            ys.extend([t - h, b, t, b - h]);
+        }
+        let near = |v: i32, list: &[i32]| list.iter().copied().filter(|c| (c - v).abs() <= dist).min_by_key(|c| (c - v).abs()).unwrap_or(v);
+        (near(pos.0, &xs), near(pos.1, &ys))
     }
 
     // --- Меню и выход ------------------------------------------------------------------------
 
-    fn menu_items(&self) -> Vec<MenuItem> {
-        let mut items: Vec<MenuItem> =
-            self.panels.iter().enumerate().map(|(i, p)| MenuItem::Cmd(CMD_PANEL + i, p.def.name.clone(), p.visible)).collect();
+    /// Открыть меню после текущего сообщения (из обработчика касания его открывать нельзя).
+    fn post_menu(&mut self, panel: Option<usize>, key: Option<usize>) {
+        self.menu_ctx = panel.map(|i| (i, key));
+        unsafe {
+            let _ = PostMessageW(Some(self.main), WM_APP_MENU, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn menu_items(&mut self) -> Vec<MenuItem> {
+        let cmd = |id: usize, text: &str| MenuItem::Cmd(id, text.to_string(), false);
+        let mut items = Vec::new();
+        if let Some((i, key)) = self.menu_ctx.filter(|(i, _)| *i < self.panels.len()) {
+            let p = &self.panels[i];
+            let edit = if key.is_some() { "Изменить эту кнопку…" } else { "Изменить панель…" };
+            items.push(MenuItem::Title(format!("Панель «{}»", p.def.name)));
+            items.push(cmd(CMD_EDIT_HERE, edit));
+            items.push(cmd(CMD_BIGGER, "Крупнее"));
+            items.push(cmd(CMD_SMALLER, "Мельче"));
+            if (p.scale - 1.0).abs() > 0.01 {
+                items.push(cmd(CMD_SCALE_RESET, &format!("Обычный размер (сейчас {:.0}%)", p.scale * 100.0)));
+            }
+            items.push(cmd(CMD_HIDE_HERE, "Спрятать панель"));
+            items.push(MenuItem::Separator);
+        }
+        let panels = self.panels.iter().enumerate().map(|(i, p)| MenuItem::Cmd(CMD_PANEL + i, p.def.name.clone(), p.visible)).collect();
+        items.push(MenuItem::Sub("Панели".into(), panels));
+        let mut sets: Vec<MenuItem> =
+            self.settings.sets.keys().enumerate().map(|(n, name)| MenuItem::Cmd(CMD_SET + n, name.clone(), false)).collect();
+        if !sets.is_empty() {
+            sets.push(MenuItem::Separator);
+        }
+        sets.push(cmd(CMD_SAVE_SET, "Запомнить открытые панели как набор"));
+        items.push(MenuItem::Sub("Наборы".into(), sets));
+        items.push(cmd(CMD_GROUP, "Показать / спрятать панели"));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::Cmd(CMD_GROUP, "Показать / спрятать панели".into(), false));
-        items.push(MenuItem::Cmd(CMD_RELOAD, "Перечитать настройки".into(), false));
-        items.push(MenuItem::Cmd(CMD_FOLDER, "Открыть папку настроек".into(), false));
+        items.push(cmd(CMD_EDITOR, "Редактор панелей…"));
+        items.push(cmd(CMD_SETTINGS, "Настройки…"));
+        items.push(MenuItem::Cmd(CMD_AUTOSTART, "Запускать вместе с Windows".into(), autostart::enabled()));
+        items.push(cmd(CMD_FOLDER, "Открыть папку настроек"));
+        items.push(cmd(CMD_RELOAD, "Перечитать настройки"));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::Cmd(CMD_QUIT, "Выход".into(), false));
+        items.push(cmd(CMD_QUIT, "Выход"));
         items
     }
 
     fn menu_command(&mut self, cmd: usize) {
+        let ctx = self.menu_ctx.take().filter(|(i, _)| *i < self.panels.len());
+        match (cmd, ctx) {
+            (CMD_EDIT_HERE, Some((i, key))) => self.open_editor(Some(i), key, false),
+            (CMD_BIGGER, Some((i, _))) => self.scale_panel(i, Some(1.15)),
+            (CMD_SMALLER, Some((i, _))) => self.scale_panel(i, Some(1.0 / 1.15)),
+            (CMD_SCALE_RESET, Some((i, _))) => self.scale_panel(i, None),
+            (CMD_HIDE_HERE, Some((i, _))) => self.set_visible(i, false),
+            _ => {}
+        }
         match cmd {
+            CMD_EDITOR => self.open_editor(ctx.map(|(i, _)| i), None, false),
+            CMD_SETTINGS => self.open_editor(None, None, true),
+            CMD_AUTOSTART => self.toggle_autostart(),
+            CMD_SAVE_SET => self.save_current_set(),
+            c if (CMD_SET..CMD_SET + self.settings.sets.len()).contains(&c) => {
+                if let Some(name) = self.settings.sets.keys().nth(c - CMD_SET).cloned() {
+                    self.apply_set(&name);
+                }
+            }
             CMD_GROUP => self.toggle_group(),
             CMD_RELOAD => self.reload(true),
             CMD_FOLDER => {
@@ -1048,17 +1316,28 @@ fn quiet_pen(hwnd: HWND) {
 
 fn show_menu(main: HWND) {
     let Some(items) = with_app(|app| app.menu_items()) else { return };
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for item in &items {
-            let _ = match item {
-                MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
-                MenuItem::Cmd(id, text, checked) => {
-                    let check = if *checked { MF_CHECKED } else { MF_UNCHECKED };
-                    AppendMenuW(menu, MF_STRING | check, *id, &HSTRING::from(text.as_str()))
-                }
-            };
+    unsafe fn build(items: &[MenuItem]) -> Option<HMENU> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for item in items {
+                let _ = match item {
+                    MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+                    MenuItem::Title(text) => AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, &HSTRING::from(text.as_str())),
+                    MenuItem::Cmd(id, text, checked) => {
+                        let check = if *checked { MF_CHECKED } else { MF_UNCHECKED };
+                        AppendMenuW(menu, MF_STRING | check, *id, &HSTRING::from(text.as_str()))
+                    }
+                    MenuItem::Sub(text, sub) => match build(sub) {
+                        Some(h) => AppendMenuW(menu, MF_STRING | MF_POPUP, h.0 as usize, &HSTRING::from(text.as_str())),
+                        None => Ok(()),
+                    },
+                };
+            }
+            Some(menu)
         }
+    }
+    unsafe {
+        let Some(menu) = build(&items) else { return };
         let prev = GetForegroundWindow();
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1083,7 +1362,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 WM_LBUTTONUP => {
                     with_app(|app| app.toggle_group());
                 }
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    with_app(|app| app.menu_ctx = None);
+                    show_menu(hwnd);
+                }
                 _ => {}
             }
             return LRESULT(0);

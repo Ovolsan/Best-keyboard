@@ -185,7 +185,8 @@ impl Panel {
             Some(Phase::Circled(cw)) => key.circle(cw).map(|a| circle_label(&a, v)),
             _ => None,
         };
-        let label = circled.unwrap_or_else(|| key.label.clone().unwrap_or_else(|| auto_label(&key.tap, v, false)));
+        let auto = || if key.icon.is_some() { String::new() } else { auto_label(&key.tap, v, false) };
+        let label = circled.unwrap_or_else(|| key.label.clone().unwrap_or_else(auto));
         let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
         let hints: Vec<(Dir, String, bool)> = Dir::ALL
             .into_iter()
@@ -216,6 +217,7 @@ impl Panel {
             hint_size: (u * 0.24).min(rect.h() * 0.28) * if key.round { 0.8 } else { 1.0 },
             hints,
             bold: v.bold,
+            icon: key.icon.filter(|_| !matches!(phase, Some(Phase::Circled(_)))),
         }
     }
 }
@@ -230,6 +232,7 @@ struct KeyLook {
     hints: Vec<(Dir, String, bool)>,
     hint_size: f32,
     bold: bool,
+    icon: Option<char>,
 }
 
 fn label_size(key: &KeyDef, label: &str, u: f32, rect: Rect, has_hints: bool) -> f32 {
@@ -264,6 +267,7 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
             color: if *active { t.hint_active } else { t.hint },
             max_w: inner.w() * if col == 0 { 0.6 } else if it.round { 0.3 } else { 0.4 },
             max_h: inner.h() * 0.45,
+            icon: false,
         };
         p.text(s, inner, &style);
     }
@@ -276,9 +280,33 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
         _ => 0.0,
     };
     let sides = it.hints.iter().any(|(d, _, _)| d.grid().0 != 0);
-    let rect = Rect { t: it.rect.t + shift, b: it.rect.b + shift, ..it.rect };
+    let mut rect = Rect { t: it.rect.t + shift, b: it.rect.b + shift, ..it.rect };
+    let mut label_size = it.label_size;
+    if let Some(icon) = it.icon {
+        // Значок сверху, подпись (если есть) мелко под ним.
+        let (icon_rect, size) = if it.label.is_empty() {
+            (rect, it.rect.w().min(it.rect.h()) * 0.5)
+        } else {
+            let split = rect.t + rect.h() * 0.62;
+            let icon_rect = Rect { b: split, ..rect };
+            rect = Rect { t: split - rect.h() * 0.04, ..rect };
+            label_size = label_size.min(rect.h() * 0.8);
+            (icon_rect, it.rect.w().min(icon_rect.h()) * 0.62)
+        };
+        let style = TextStyle {
+            size,
+            bold: false,
+            h: Align::Center,
+            v: Align::Center,
+            color: it.text,
+            max_w: it.rect.w() * 0.9,
+            max_h: icon_rect.h(),
+            icon: true,
+        };
+        p.text(&icon.to_string(), icon_rect, &style);
+    }
     let style = TextStyle {
-        size: it.label_size,
+        size: label_size,
         bold: it.bold,
         h: Align::Center,
         v: Align::Center,
@@ -288,7 +316,8 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
             (true, false) => 0.6,
             _ => 0.9,
         },
-        max_h: it.rect.h() * 0.8,
+        max_h: rect.h() * 0.8,
+        icon: false,
     };
     p.text(&it.label, rect, &style);
 }
@@ -324,7 +353,11 @@ fn auto_label(actions: &[Action], v: &View, hint: bool) -> String {
         }
         Action::Text(s) => s.trim().to_string(),
         Action::Sticky(vk) | Action::Toggle(vk) => v.labels.key(*vk),
-        Action::Hold(vks) => vks.iter().map(|&k| v.labels.key(k)).collect::<Vec<_>>().join("+"),
+        Action::Hold(vks) | Action::Press(vks) | Action::Release(vks) => {
+            vks.iter().map(|&k| v.labels.key(k)).collect::<Vec<_>>().join("+")
+        }
+        Action::Set(name) => name.clone(),
+        Action::Edit => "✎".into(),
         Action::NextLanguage => v.labels.lang.clone(),
         Action::TogglePanels => "⌨".into(),
         Action::Menu => "☰".into(),
