@@ -128,7 +128,14 @@ pub fn run(dir: PathBuf) -> Result<()> {
             Some(hinst),
             None,
         )?;
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
+        // Программа работает от администратора, а Проводник и обычные программы — нет.
+        // Windows не пропускает их сообщения вверх, поэтому явно разрешаем нужные:
+        // перезапуск Проводника (вернуть значок), «показать панели» и закрытие.
+        for m in [taskbar_created, WM_APP_SHOW, WM_CLOSE] {
+            let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
+        }
 
         let app = App::new(dir, main, hinst)?;
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -435,6 +442,8 @@ impl App {
             phase: if key.is_some() { Phase::Pressed } else { Phase::Dragging },
             dir: None,
             held: Vec::new(),
+            circle: Default::default(),
+            slide: None,
         };
         if kind == Kind::Mouse {
             unsafe { SetCapture(p.hwnd) };
@@ -464,8 +473,10 @@ impl App {
     }
 
     fn pointer_move(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
+        let s = &self.settings;
         let p = &mut self.panels[i];
-        let threshold = self.settings.swipe_distance * p.def.unit * p.k();
+        let unit = p.def.unit * p.k();
+        let distance = p.def.swipe_distance.unwrap_or(s.swipe_distance);
         let Some(t) = p.touches.iter_mut().find(|t| t.id == id) else {
             // Перо над панелью или мышь без нажатия — подсветка кнопки.
             if flags & PF_INCONTACT == 0 {
@@ -479,17 +490,28 @@ impl App {
         };
         t.last = (x, y);
         let (dx, dy) = ((x - t.start.0) as f32, (y - t.start.1) as f32);
+        // Палец толще пера, поэтому для него порог свайпа свой (в той же пропорции и на панелях со своим порогом).
+        let threshold = unit
+            * match t.kind {
+                Kind::Touch => distance * s.swipe_distance_touch / s.swipe_distance.max(0.01),
+                _ => distance,
+            };
         let mut changed = false;
+        let mut dragged = false;
+        let mut slid: Vec<Vec<Action>> = Vec::new();
         match t.phase {
             Phase::Dragging => {
                 p.pos = (t.origin.0 + dx as i32, t.origin.1 + dy as i32);
-                move_window(p);
+                dragged = true;
             }
-            Phase::Pressed | Phase::Swiping => {
+            Phase::Pressed | Phase::Swiping | Phase::Circled(_) => {
                 let Some(k) = t.key else { return };
                 let def = &p.def.keys[k];
                 if def.holds().is_some() {
                     return;
+                }
+                if s.circles {
+                    t.circle.update(x as f32, y as f32, (unit * 0.08).max(2.0));
                 }
                 let far = dx.hypot(dy) >= threshold;
                 if far {
@@ -498,10 +520,20 @@ impl App {
                         let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
                     }
                 }
-                let (phase, dir) = if far && def.has_swipes() {
-                    (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe(d).is_some()))
-                } else {
-                    (Phase::Pressed, None)
+                let circled = s.circles.then(|| t.circle.done(s.circle_degrees)).flatten().filter(|&cw| def.circle(cw).is_some());
+                let horizontal = dx.abs() >= dy.abs();
+                let slides = def.slider.as_ref().is_some_and(|sl| if horizontal { sl.horizontal() } else { sl.vertical() });
+                let (phase, dir) = match t.phase {
+                    // Обведённый круг уже не отменяется: можно спокойно довести линию.
+                    Phase::Circled(cw) => (Phase::Circled(cw), None),
+                    _ if circled.is_some() => (Phase::Circled(circled == Some(true)), None),
+                    _ if far && slides => {
+                        let start = if horizontal { t.start.0 } else { t.start.1 } as f32;
+                        t.slide = Some((horizontal, start));
+                        (Phase::Sliding, None)
+                    }
+                    _ if far && def.has_swipes() => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe(d).is_some())),
+                    _ => (Phase::Pressed, None),
                 };
                 if phase != t.phase || dir != t.dir {
                     t.phase = phase;
@@ -509,10 +541,49 @@ impl App {
                     changed = true;
                 }
             }
-            Phase::Repeating | Phase::LongDone => {}
+            Phase::Sliding | Phase::Repeating | Phase::LongDone => {}
         }
-        if changed {
+        if t.phase == Phase::Sliding
+            && let Some(k) = t.key
+            && let Some(sl) = &p.def.keys[k].slider
+            && let Some((horizontal, mut anchor)) = t.slide
+        {
+            let pos = if horizontal { x } else { y } as f32;
+            let step = sl.step.unwrap_or(s.slide_step) * unit;
+            let (back, fwd) = if horizontal { (&sl.left, &sl.right) } else { (&sl.up, &sl.down) };
+            while pos - anchor >= step && slid.len() < 100 {
+                anchor += step;
+                slid.push(fwd.clone());
+            }
+            while anchor - pos >= step && slid.len() < 100 {
+                anchor -= step;
+                slid.push(back.clone());
+            }
+            t.slide = Some((horizontal, anchor));
+        }
+        if dragged {
+            move_window(p);
+        }
+        for actions in &slid {
+            self.slide_step(i, actions);
+        }
+        if !slid.is_empty() {
+            self.refresh();
+        } else if changed {
             self.render(i);
+        }
+    }
+
+    /// Один шаг слайдера. Модификаторы на одно нажатие не сбрасываются до конца движения:
+    /// со включённым Shift слайдер по пробелу выделяет текст.
+    fn slide_step(&mut self, i: usize, actions: &[Action]) {
+        for a in actions {
+            match a {
+                Action::Keys(vks) => input::combo(vks),
+                Action::Text(s) => input::text(s),
+                Action::Wait(_) => {}
+                other => self.exec(i, other),
+            }
         }
     }
 
@@ -549,8 +620,12 @@ impl App {
                         None => def.tap.clone(),
                     };
                 }
+                Phase::Circled(cw) => todo = def.circle(cw).unwrap_or_default(),
                 _ => {}
             }
+        }
+        if t.phase == Phase::Sliding {
+            self.release_latched();
         }
         if t.phase == Phase::Dragging {
             self.remember(i);

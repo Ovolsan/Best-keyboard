@@ -1,8 +1,14 @@
 [package]
 name = "best-keyboard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Экранная клавиатура и панели кнопок для Windows со свайпами"
+
+[features]
+default = ["elevate"]
+# Релизная сборка запускается от имени администратора: иначе Windows не пропускает нажатия
+# в окна, открытые от администратора. Без этого: cargo build --release --no-default-features
+elevate = []
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

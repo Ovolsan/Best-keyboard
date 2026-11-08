@@ -9,6 +9,7 @@
 
 use crate::action::{self, Action};
 use crate::gesture::Dir;
+use crate::keys;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -58,11 +59,19 @@ impl<'de> Deserialize<'de> for Color {
 pub struct Settings {
     pub font: String,
     pub bold: bool,
-    /// Сколько нужно провести, чтобы нажатие стало свайпом, в долях ячейки.
+    /// Сколько нужно провести пером или мышью, чтобы нажатие стало свайпом, в долях ячейки.
     pub swipe_distance: f32,
+    /// То же для пальца: палец толще и дрожит сильнее.
+    pub swipe_distance_touch: f32,
     pub long_press_ms: u32,
     pub repeat_interval_ms: u32,
     pub double_tap_ms: u32,
+    /// Шаг слайдера по умолчанию: через сколько долей ячейки повторяется действие.
+    pub slide_step: f32,
+    /// Круговые жесты по клавишам.
+    pub circles: bool,
+    /// На сколько градусов нужно обвести, чтобы жест засчитался кругом.
+    pub circle_degrees: f32,
     /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
     pub pen_windows_gestures: bool,
     pub theme: Theme,
@@ -74,9 +83,13 @@ impl Default for Settings {
             font: "Segoe UI".into(),
             bold: false,
             swipe_distance: 0.4,
+            swipe_distance_touch: 0.5,
             long_press_ms: 450,
             repeat_interval_ms: 40,
             double_tap_ms: 350,
+            slide_step: 0.25,
+            circles: true,
+            circle_degrees: 300.0,
             pen_windows_gestures: false,
             theme: Theme::default(),
         }
@@ -152,7 +165,29 @@ pub struct PanelDef {
     /// Показывать при первом запуске.
     pub visible: bool,
     pub place: Place,
+    /// Своя чувствительность свайпа для этой панели (иначе — из общих настроек).
+    pub swipe_distance: Option<f32>,
     pub keys: Vec<KeyDef>,
+}
+
+/// Слайдер: пока ведёте по клавише, действие повторяется через каждые `step` долей ячейки.
+#[derive(Clone, Debug, Default)]
+pub struct Slider {
+    pub left: Vec<Action>,
+    pub right: Vec<Action>,
+    pub up: Vec<Action>,
+    pub down: Vec<Action>,
+    pub step: Option<f32>,
+}
+
+impl Slider {
+    pub fn horizontal(&self) -> bool {
+        !self.left.is_empty() || !self.right.is_empty()
+    }
+
+    pub fn vertical(&self) -> bool {
+        !self.up.is_empty() || !self.down.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +201,11 @@ pub struct KeyDef {
     pub long: Vec<Action>,
     pub repeat: bool,
     pub swipes: [Option<Swipe>; 8],
+    pub slider: Option<Slider>,
+    /// Круг по часовой стрелке. Если не задан, у буквенных клавиш — та же клавиша с Shift.
+    pub cw: Option<Vec<Action>>,
+    /// Круг против часовой стрелки.
+    pub ccw: Option<Vec<Action>>,
     pub accent: bool,
     pub round: bool,
     /// Размер шрифта в долях ячейки.
@@ -185,6 +225,21 @@ impl KeyDef {
 
     pub fn has_swipes(&self) -> bool {
         self.swipes.iter().any(Option::is_some)
+    }
+
+    /// Что сделать на круговой жест; `None` — у клавиши нет кругового жеста.
+    pub fn circle(&self, clockwise: bool) -> Option<Vec<Action>> {
+        let explicit = if clockwise { &self.cw } else { &self.ccw };
+        if let Some(a) = explicit {
+            return Some(a.clone());
+        }
+        match self.tap.as_slice() {
+            [Action::Keys(vks)] if clockwise && vks.len() == 1 && !keys::is_modifier(vks[0]) => {
+                let shift = keys::parse("shift")?;
+                Some(vec![Action::Keys(vec![shift, vks[0]])])
+            }
+            _ => None,
+        }
     }
 
     /// Кнопка удерживает клавиши, пока её держат (`hold:`).
@@ -218,6 +273,7 @@ struct PanelFile {
     visible: bool,
     #[serde(default)]
     place: Place,
+    swipe_distance: Option<f32>,
     #[serde(default, rename = "key")]
     keys: Vec<KeyFile>,
 }
@@ -241,11 +297,24 @@ struct KeyFile {
     sw: Option<ActionFile>,
     w: Option<ActionFile>,
     nw: Option<ActionFile>,
+    slider: Option<SliderFile>,
+    cw: Option<ActionFile>,
+    ccw: Option<ActionFile>,
     #[serde(default)]
     style: Style,
     #[serde(default)]
     shape: Shape,
     font: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SliderFile {
+    left: Option<ActionFile>,
+    right: Option<ActionFile>,
+    up: Option<ActionFile>,
+    down: Option<ActionFile>,
+    step: Option<f32>,
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -339,6 +408,27 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
                 swipes[d as usize] = Some(Swipe { actions, label });
             }
         }
+        let opt = |what: &str, a: Option<ActionFile>| -> Result<Option<Vec<Action>>, String> {
+            a.map(|a| parse_steps(a.into_parts().0).map_err(|e| at(what, e))).transpose()
+        };
+        let cw = opt("cw", k.cw)?;
+        let ccw = opt("ccw", k.ccw)?;
+        let slider = match k.slider {
+            Some(s) => {
+                let slider = Slider {
+                    left: opt("slider.left", s.left)?.unwrap_or_default(),
+                    right: opt("slider.right", s.right)?.unwrap_or_default(),
+                    up: opt("slider.up", s.up)?.unwrap_or_default(),
+                    down: opt("slider.down", s.down)?.unwrap_or_default(),
+                    step: s.step.map(|v| v.max(0.05)),
+                };
+                if !slider.horizontal() && !slider.vertical() {
+                    return Err(at("slider", "нужно хотя бы одно из left, right, up, down".into()));
+                }
+                Some(slider)
+            }
+            None => None,
+        };
         if k.size[0] <= 0.0 || k.size[1] <= 0.0 {
             return Err(at("size", "размер должен быть больше нуля".into()));
         }
@@ -352,6 +442,9 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             long,
             repeat: k.repeat,
             swipes,
+            slider,
+            cw,
+            ccw,
             accent: k.style == Style::Accent,
             round: k.shape == Shape::Round,
             font: k.font,
@@ -367,6 +460,7 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         pinned: f.pinned,
         visible: f.visible,
         place: f.place,
+        swipe_distance: f.swipe_distance.map(|v| v.clamp(0.05, 3.0)),
         keys,
     })
 }
@@ -532,5 +626,37 @@ mod tests {
         assert_eq!(k.swipe(Dir::N).unwrap().label.as_deref(), Some("Всё"));
         assert_eq!(k.swipe(Dir::S).unwrap().actions.len(), 2);
         assert!(k.swipe(Dir::E).is_none());
+        // У сочетания клавиш кругового жеста по умолчанию нет.
+        assert!(k.circle(true).is_none() && k.circle(false).is_none());
+    }
+
+    #[test]
+    fn slider_and_circles() {
+        let text = r#"
+            [[key]]
+            at = [0, 0]
+            tap = "space"
+            slider = { left = "left", right = "right", step = 0.2 }
+            ccw = "ctrl+z"
+
+            [[key]]
+            at = [1, 0]
+            tap = "a"
+
+            [[key]]
+            at = [2, 0]
+            tap = "mod:shift"
+            slider = {}
+        "#;
+        let f: PanelFile = toml::from_str(text).unwrap();
+        assert!(convert_panel("t", f).unwrap_err().contains("slider"));
+
+        let ok = text.rsplit_once("[[key]]").unwrap().0;
+        let def = convert_panel("t", toml::from_str(ok).unwrap()).unwrap();
+        let s = def.keys[0].slider.as_ref().unwrap();
+        assert!(s.horizontal() && !s.vertical());
+        assert_eq!(s.step, Some(0.2));
+        assert!(def.keys[0].circle(false).is_some());
+        assert!(matches!(def.keys[1].circle(true).as_deref(), Some([Action::Keys(v)]) if v.len() == 2));
     }
 }

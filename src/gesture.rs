@@ -53,9 +53,88 @@ pub fn pick(dx: f32, dy: f32, has: impl Fn(Dir) -> bool) -> Option<Dir> {
     [first, second].into_iter().map(Dir::from_sector).find(|&d| has(d))
 }
 
+/// Круговой жест: сколько повернуло направление движения с начала касания.
+/// Считается по самому следу, поэтому круг можно рисовать где угодно, а не вокруг точки нажатия.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Circle {
+    /// Накопленный поворот в радианах: больше нуля — по часовой стрелке (ось y вниз).
+    pub turned: f32,
+    anchor: Option<(f32, f32)>,
+    heading: Option<f32>,
+}
+
+impl Circle {
+    /// Добавляет точку следа. Отрезки короче `step` пропускаются, чтобы не ловить дрожание руки.
+    pub fn update(&mut self, x: f32, y: f32, step: f32) {
+        let Some((ax, ay)) = self.anchor else {
+            self.anchor = Some((x, y));
+            return;
+        };
+        let (dx, dy) = (x - ax, y - ay);
+        if dx.hypot(dy) < step {
+            return;
+        }
+        let heading = dy.atan2(dx);
+        if let Some(prev) = self.heading {
+            let d = wrap(heading - prev);
+            // Резкий разворот (свайп туда-обратно) — не круг.
+            if d.abs() < 135f32.to_radians() {
+                self.turned += d;
+            }
+        }
+        self.heading = Some(heading);
+        self.anchor = Some((x, y));
+    }
+
+    /// `Some(true)` — круг по часовой, `Some(false)` — против, если повернули хотя бы на `degrees`.
+    pub fn done(&self, degrees: f32) -> Option<bool> {
+        (self.turned.abs() >= degrees.to_radians()).then_some(self.turned > 0.0)
+    }
+}
+
+/// Угол в пределах (-π, π].
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let a = a.rem_euclid(TAU);
+    if a > PI { a - TAU } else { a }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Круг радиусом `r`, начинающийся в (0, 0): центр сдвинут вправо.
+    fn draw_circle(clockwise: bool, turns: f32) -> Circle {
+        let mut c = Circle::default();
+        let (r, n) = (30.0f32, 72);
+        let total = (n as f32 * turns) as i32;
+        for i in 0..=total {
+            let a = std::f32::consts::TAU * i as f32 / n as f32 * if clockwise { 1.0 } else { -1.0 };
+            let (x, y) = (r - r * a.cos(), -r * a.sin());
+            c.update(x, y, 3.0);
+        }
+        c
+    }
+
+    #[test]
+    fn circles() {
+        // Старт в левой точке круга, движение вверх и вправо — по часовой стрелке на экране.
+        assert_eq!(draw_circle(true, 1.0).done(300.0), Some(true));
+        assert_eq!(draw_circle(false, 1.0).done(300.0), Some(false));
+        assert_eq!(draw_circle(true, 0.5).done(300.0), None);
+    }
+
+    #[test]
+    fn straight_and_back_is_not_circle() {
+        let mut c = Circle::default();
+        for i in 0..=20 {
+            c.update(i as f32 * 3.0, 0.0, 2.0);
+        }
+        for i in (0..=20).rev() {
+            c.update(i as f32 * 3.0, 0.5, 2.0);
+        }
+        assert_eq!(c.done(300.0), None);
+    }
 
     #[test]
     fn exact_directions() {

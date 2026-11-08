@@ -2,7 +2,7 @@
 
 use crate::action::Action;
 use crate::config::{Color, KeyDef, PanelDef, Theme};
-use crate::gesture::Dir;
+use crate::gesture::{Circle, Dir};
 use crate::keys::{self, Labels};
 use crate::render::{Align, Gfx, Painter, Rect, Surface, TextStyle};
 use std::collections::HashMap;
@@ -21,6 +21,10 @@ pub enum Phase {
     Pressed,
     /// Сдвинулась: при отпускании сработает свайп `dir`.
     Swiping,
+    /// Слайдер: действие повторяется по ходу движения, отпускание ничего не добавляет.
+    Sliding,
+    /// Обвели круг: при отпускании сработает круговой жест (`true` — по часовой).
+    Circled(bool),
     /// Долгое нажатие повторяет действие.
     Repeating,
     /// Долгое нажатие уже сработало, отпускание ничего не делает.
@@ -42,6 +46,9 @@ pub struct Touch {
     pub dir: Option<Dir>,
     /// Клавиши, зажатые этой кнопкой (`hold:`).
     pub held: Vec<u16>,
+    pub circle: Circle,
+    /// Слайдер: ось (`true` — горизонталь) и точка, от которой отсчитывается следующий шаг.
+    pub slide: Option<(bool, f32)>,
 }
 
 /// Состояние модификатора, включённого с панели.
@@ -160,7 +167,10 @@ impl Panel {
             _ => None,
         };
         let panel_on = matches!(key.tap.as_slice(), [Action::PanelToggle(id)] if v.shown.contains(id));
+        let phase = touch.map(|t| t.phase);
         let (fill, text) = match (touch, mod_state) {
+            _ if phase == Some(Phase::Sliding) => (t.key_latched, t.hint_active),
+            _ if matches!(phase, Some(Phase::Circled(_))) => (t.key_latched, t.hint_active),
             (Some(_), _) if swiping.is_some() => (t.key_hover, t.text),
             (Some(_), _) => (t.key_pressed, t.text_pressed),
             (None, Some(ModState::Locked | ModState::Toggled)) => (t.key_locked, t.text_pressed),
@@ -170,13 +180,30 @@ impl Panel {
             _ if key.accent => (t.key_accent, t.text),
             _ => (t.key, t.text),
         };
-        let label = key.label.clone().unwrap_or_else(|| auto_label(&key.tap, v, false));
+        // Пока круг обведён, на клавише видно, что получится при отпускании.
+        let circled = match phase {
+            Some(Phase::Circled(cw)) => key.circle(cw).map(|a| circle_label(&a, v)),
+            _ => None,
+        };
+        let label = circled.unwrap_or_else(|| key.label.clone().unwrap_or_else(|| auto_label(&key.tap, v, false)));
+        let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
         let hints: Vec<(Dir, String, bool)> = Dir::ALL
             .into_iter()
             .filter_map(|d| {
-                let s = key.swipe(d)?;
-                let text = s.label.clone().unwrap_or_else(|| auto_label(&s.actions, v, true));
-                Some((d, text, swiping == Some(d)))
+                if let Some(s) = key.swipe(d) {
+                    let text = s.label.clone().unwrap_or_else(|| auto_label(&s.actions, v, true));
+                    return Some((d, text, swiping == Some(d)));
+                }
+                // Стрелки по краям показывают, что клавиша — слайдер.
+                let sl = key.slider.as_ref()?;
+                let (arrow, horizontal, actions) = match d {
+                    Dir::W => ("◂", true, &sl.left),
+                    Dir::E => ("▸", true, &sl.right),
+                    Dir::N => ("▴", false, &sl.up),
+                    Dir::S => ("▾", false, &sl.down),
+                    _ => return None,
+                };
+                (!actions.is_empty()).then(|| (d, arrow.to_string(), sliding == Some(horizontal)))
             })
             .collect();
         KeyLook {
@@ -264,6 +291,18 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
         max_h: it.rect.h() * 0.8,
     };
     p.text(&it.label, rect, &style);
+}
+
+/// Подпись результата кругового жеста: «Shift+буква» показывается заглавной буквой.
+fn circle_label(actions: &[Action], v: &View) -> String {
+    if let [Action::Keys(vks)] = actions
+        && let [m, vk] = vks.as_slice()
+        && keys::is_shift(*m)
+    {
+        let shifted = Labels { shift: true, ..v.labels.clone() };
+        return shifted.key(*vk);
+    }
+    auto_label(actions, v, false)
 }
 
 /// Подпись по действию, если она не задана в настройках.
