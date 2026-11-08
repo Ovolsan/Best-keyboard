@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
 
+/// Мелкий шаг сдвига: стрелки и перетаскивание с Alt.
+const FINE_STEP: f32 = 0.05;
 const TITLE: &str = "Best keyboard — редактор";
 const SAVE_DELAY: Duration = Duration::from_millis(350);
 const UNDO_MERGE: Duration = Duration::from_millis(800);
@@ -453,7 +455,7 @@ impl Editor {
             return;
         }
         let typing = ctx.text_edit_focused();
-        let (undo, redo, del, dup, all, arrows) = ctx.input(|i| {
+        let (undo, redo, del, dup, all, arrows, coarse) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             // В русской раскладке «логическая» клавиша — «я», поэтому смотрим и на физическую.
             let key_pressed = |k: Key| {
@@ -478,6 +480,7 @@ impl Editor {
                 cmd && key_pressed(Key::D),
                 cmd && key_pressed(Key::A),
                 arrows,
+                i.modifiers.shift,
             )
         });
         if typing {
@@ -503,8 +506,10 @@ impl Editor {
             let keys: Vec<&EdKey> = self.selected.iter().filter_map(|&i| d.panel.keys.get(i)).collect();
             let min_x = keys.iter().map(|k| k.at[0]).fold(f32::MAX, f32::min);
             let min_y = keys.iter().map(|k| k.at[1]).fold(f32::MAX, f32::min);
-            let dx = (arrows.0 * self.grid).max(-min_x);
-            let dy = (arrows.1 * self.grid).max(-min_y);
+            // Стрелки — мелкий шаг, Shift+стрелки — шаг сетки.
+            let step = if coarse { self.grid } else { FINE_STEP };
+            let dx = (arrows.0 * step).max(-min_x);
+            let dy = (arrows.1 * step).max(-min_y);
             for &i in &self.selected {
                 if let Some(k) = d.panel.keys.get_mut(i) {
                     k.at = [k.at[0] + dx, k.at[1] + dy];
@@ -634,7 +639,7 @@ impl Editor {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.weak("Тащите кнопку — переставить, уголок — размер. Новая кнопка — «+ Кнопка» или двойной щелчок по пустому месту. Несколько кнопок — Ctrl/Shift+щелчок или рамка по пустому месту, Ctrl+A — все. Del — удалить, Ctrl+D — копия, стрелки — сдвиг.");
+            ui.weak("Тащите кнопку — переставить, уголок — размер. Новая кнопка — «+ Кнопка» или двойной щелчок по пустому месту. Несколько кнопок — Ctrl/Shift+щелчок или рамка по пустому месту, Ctrl+A — все. Del — удалить, Ctrl+D — копия. Сдвиг: стрелки — на 0,05, Shift+стрелки — на шаг сетки, перетаскивание с Alt — без сетки.");
             self.canvas(ui);
         });
     }
@@ -709,7 +714,9 @@ impl Editor {
         }
 
         let cell_of = |p: Pos2| (p - origin) / cell;
-        let snap = |v: f32| (v / grid).round() * grid;
+        // С зажатым Alt кнопки двигаются мелким шагом, без прилипания к сетке.
+        let step = if ui.input(|i| i.modifiers.alt) { FINE_STEP } else { grid };
+        let snap = |v: f32| (v / step).round() * step;
         let hit = |p: Pos2| keys.iter().enumerate().rev().find(|(_, k)| key_rect(k).contains(p)).map(|(i, _)| i);
         // Ctrl или Shift — добавить к выделению или убрать из него.
         let add = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
@@ -932,8 +939,8 @@ impl Editor {
             ui.end_row();
             ui.label("Место (столбец, строка)");
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut k.at[0]).range(0.0..=100.0).speed(grid * 0.2));
-                ui.add(egui::DragValue::new(&mut k.at[1]).range(0.0..=100.0).speed(grid * 0.2));
+                ui.add(egui::DragValue::new(&mut k.at[0]).range(0.0..=100.0).speed(0.01).fixed_decimals(2));
+                ui.add(egui::DragValue::new(&mut k.at[1]).range(0.0..=100.0).speed(0.01).fixed_decimals(2));
             });
             ui.end_row();
             ui.label("Размер");
@@ -1052,7 +1059,17 @@ impl Editor {
         let mut proto = orig.clone();
 
         ui.add_space(6.0);
+        // Место группы — левый верхний угол её рамки; изменение сдвигает все кнопки вместе.
+        let min_x = keys.iter().map(|k| k.at[0]).fold(f32::MAX, f32::min);
+        let min_y = keys.iter().map(|k| k.at[1]).fold(f32::MAX, f32::min);
+        let (mut gx, mut gy) = (min_x, min_y);
         egui::Grid::new("multi_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Место группы");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut gx).range(0.0..=100.0).speed(0.01).fixed_decimals(2));
+                ui.add(egui::DragValue::new(&mut gy).range(0.0..=100.0).speed(0.01).fixed_decimals(2));
+            });
+            ui.end_row();
             ui.label("Размер");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut proto.size[0]).range(0.1..=40.0).speed(grid * 0.2));
@@ -1091,6 +1108,13 @@ impl Editor {
             ui.end_row();
         });
         ui.checkbox(&mut proto.repeat, "Повторять, пока кнопку держат");
+        if (gx, gy) != (min_x, min_y) {
+            let (dx, dy) = (gx - min_x, gy - min_y);
+            for &i in &self.selected {
+                let k = &mut d.panel.keys[i];
+                k.at = [k.at[0] + dx, k.at[1] + dy];
+            }
+        }
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
