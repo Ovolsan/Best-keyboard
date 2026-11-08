@@ -619,6 +619,14 @@ pub fn ensure_defaults(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Короткий ключ папки настроек: одна копия программы и один редактор на папку.
+pub fn dir_key(dir: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
 /// Добавляет или заменяет набор панелей в settings.toml, не трогая остальное (и комментарии).
 pub fn write_set(dir: &Path, name: &str, ids: &[String]) -> Result<(), String> {
     let path = dir.join("settings.toml");

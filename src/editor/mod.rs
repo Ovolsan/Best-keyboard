@@ -37,13 +37,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     use windows::core::HSTRING;
     unsafe {
         // Один редактор на папку настроек: второй запуск просто выводит первый на передний план.
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            opts.dir.canonicalize().unwrap_or_else(|_| opts.dir.clone()).hash(&mut h);
-            h.finish()
-        };
-        let name = HSTRING::from(format!("Local\\BestKeyboard.Editor.{key:016x}"));
+        let name = HSTRING::from(format!("Local\\BestKeyboard.Editor.{}", config::dir_key(&opts.dir)));
         let _guard = CreateMutexW(None, false, &name).map_err(|e| e.to_string())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(None, &HSTRING::from(TITLE)) {
@@ -157,6 +151,9 @@ struct Editor {
     slot: Slot,
     grid: f32,
     drag: Option<Drag>,
+    /// Масштаб и сдвиг холста (двумя пальцами, колесом мыши, Ctrl+колесом).
+    zoom: f32,
+    pan: Vec2,
     // Отмена: тексты файла до изменений.
     undo: Vec<String>,
     redo: Vec<String>,
@@ -191,6 +188,8 @@ impl Editor {
             slot: Slot::Tap,
             grid: 0.25,
             drag: None,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
             undo: Vec::new(),
             redo: Vec::new(),
             last_push: Instant::now(),
@@ -257,6 +256,8 @@ impl Editor {
         }
         self.selected.clear();
         self.slot = Slot::Tap;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
         self.undo.clear();
         self.redo.clear();
         self.recording = None;
@@ -584,6 +585,11 @@ impl Editor {
                     self.redo();
                 }
                 ui.separator();
+                let zoom_text = format!("Масштаб {:.0}%", self.zoom * 100.0);
+                if ui.button(zoom_text).on_hover_text("Сбросить масштаб и сдвиг холста. Двумя пальцами или колесом — сдвиг, щипок или Ctrl+колесо — масштаб").clicked() {
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                }
                 ui.label("Шаг сетки:");
                 egui::ComboBox::from_id_salt("grid").width(70.0).selected_text(format!("{}", self.grid)).show_ui(ui, |ui| {
                     for g in [1.0, 0.5, 0.25, 0.05] {
@@ -653,9 +659,33 @@ impl Editor {
         let cols = keys.iter().map(|k| k.at[0] + k.size[0]).fold(4.0f32, f32::max) + 1.0;
         let rows = keys.iter().map(|k| k.at[1] + k.size[1]).fold(2.0f32, f32::max) + 1.0;
         let avail = ui.available_size();
-        let cell = (avail.x / cols).min(avail.y / rows).clamp(14.0, 90.0);
+        let fit = (avail.x / cols).min(avail.y / rows).clamp(14.0, 90.0);
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        let origin = rect.min + Vec2::splat(8.0);
+
+        // Двумя пальцами: сдвиг и масштаб; колесо — прокрутка, Ctrl+колесо — масштаб.
+        let (pinch, scroll, zoom_delta) = ui.input(|i| (i.multi_touch(), i.smooth_scroll_delta(), i.zoom_delta()));
+        if resp.hovered() || pinch.is_some() {
+            let (dz, dpan) = match pinch {
+                Some(m) => (m.zoom_delta, m.translation_delta),
+                None => (zoom_delta, if zoom_delta == 1.0 { scroll } else { Vec2::ZERO }),
+            };
+            let new_zoom = (self.zoom * dz).clamp(0.3, 6.0);
+            if new_zoom != self.zoom {
+                // Точка под пальцами или курсором остаётся на месте.
+                let anchor = pinch.map(|m| m.center_pos).or(resp.hover_pos()).unwrap_or(rect.center());
+                let origin = rect.min + Vec2::splat(8.0) + self.pan;
+                let k = new_zoom / self.zoom;
+                self.pan += (anchor - origin) * (1.0 - k);
+                self.zoom = new_zoom;
+            }
+            self.pan += dpan;
+        }
+        if pinch.is_some() {
+            // Пока на холсте два пальца, кнопки не двигаются и рамка не тянется.
+            self.drag = None;
+        }
+        let cell = fit * self.zoom;
+        let origin = rect.min + Vec2::splat(8.0) + self.pan;
         let painter = ui.painter_at(rect);
         let to_screen = |x: f32, y: f32| origin + Vec2::new(x * cell, y * cell);
         let key_rect = |k: &EdKey| Rect::from_min_max(to_screen(k.at[0], k.at[1]), to_screen(k.at[0] + k.size[0], k.at[1] + k.size[1])).shrink(1.5);
@@ -722,6 +752,7 @@ impl Editor {
         let add = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
 
         if resp.drag_started()
+            && pinch.is_none()
             && let Some(p) = resp.interact_pointer_pos()
         {
             let single = match self.selected.as_slice() {
@@ -1331,6 +1362,10 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
                         Some(parts.join("+"))
                     })
                 }
+                // Ctrl+C / X / V egui присылает не нажатием клавиши, а командой буфера обмена.
+                egui::Event::Copy => Some(Some("ctrl+c".into())),
+                egui::Event::Cut => Some(Some("ctrl+x".into())),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(Some("ctrl+v".into())),
                 _ => None,
             })
         });

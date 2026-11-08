@@ -100,10 +100,12 @@ pub fn fatal(text: &str) {
 
 pub fn run(dir: PathBuf) -> Result<()> {
     unsafe {
-        // Второй запуск не создаёт ещё одну копию, а показывает панели первой.
-        let _instance = CreateMutexW(None, false, w!("Local\\BestKeyboard.Instance"))?;
+        // Второй запуск с той же папкой настроек не создаёт ещё одну копию, а показывает панели первой.
+        let key = config::dir_key(&dir);
+        let title = HSTRING::from(format!("Best keyboard {key}"));
+        let _instance = CreateMutexW(None, false, &HSTRING::from(format!("Local\\BestKeyboard.Instance.{key}")))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(main) = FindWindowW(MAIN_CLASS, None) {
+            if let Ok(main) = FindWindowW(MAIN_CLASS, &title) {
                 let _ = PostMessageW(Some(main), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
             return Ok(());
@@ -131,7 +133,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         let main = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             MAIN_CLASS,
-            w!("Best keyboard"),
+            &title,
             WS_OVERLAPPED,
             0,
             0,
@@ -462,6 +464,42 @@ impl App {
         let kind = pointer_kind(id);
         let long_ms = self.settings.long_press_ms;
         let p = &mut self.panels[i];
+        // Второй палец на панели — перетаскивание всей панели двумя пальцами.
+        // Кнопка под первым пальцем при этом не срабатывает.
+        if kind == Kind::Touch
+            && let Some(first) = p.touches.iter_mut().find(|t| t.kind == Kind::Touch)
+        {
+            // Если панель уже тащат одним пальцем, второй палец просто ничего не делает.
+            let phase = if first.phase == Phase::Dragging {
+                Phase::LongDone
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + first.id as usize);
+                }
+                for vk in first.held.drain(..) {
+                    input::release(vk);
+                }
+                first.phase = Phase::LongDone;
+                Phase::Dragging
+            };
+            let touch = Touch {
+                id,
+                kind,
+                key: None,
+                start: (x, y),
+                last: (x, y),
+                origin: p.pos,
+                phase,
+                dir: None,
+                held: Vec::new(),
+                circle: Default::default(),
+                slide: None,
+            };
+            p.touches.retain(|t| t.id != id);
+            p.touches.push(touch);
+            self.refresh();
+            return;
+        }
         let key = p.key_at(x - p.pos.0, y - p.pos.1);
         let mut touch = Touch {
             id,
