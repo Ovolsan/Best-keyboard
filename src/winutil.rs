@@ -56,6 +56,70 @@ pub fn is_shell_window(hwnd: HWND) -> bool {
     )
 }
 
+/// Текст из буфера обмена Windows.
+pub fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// Декодирует картинку в нужный формат пикселей. Файл читается в память целиком, чтобы
+/// не держать его открытым: картинку-значок можно заменить или удалить, пока программа работает.
+/// Возвращает и буфер с файлом — он должен жить, пока используется результат.
+pub fn wic_decode(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    path: &std::path::Path,
+    format: &windows::core::GUID,
+) -> Option<(windows::Win32::Graphics::Imaging::IWICFormatConverter, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let bytes = std::fs::read(path).ok()?;
+    unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(&bytes).ok()?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+        Some((conv, bytes))
+    }
+}
+
+/// Картинка из файла в пикселях RGBA (ширина, высота, байты) — декодером Windows (WIC).
+pub fn load_rgba(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (conv, _bytes) = wic_decode(&wic, path, &GUID_WICPixelFormat32bppRGBA)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut buf).ok()?;
+        Some((w, h, buf))
+    }
+}
+
 /// Программы, у которых сейчас есть видимые окна с заголовком.
 pub fn running_apps() -> Vec<String> {
     unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {

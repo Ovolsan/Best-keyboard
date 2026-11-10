@@ -4,14 +4,15 @@
 
 mod doc;
 
-use crate::config::{self, Color, Settings};
-use crate::action::{self, Action};
+use crate::config::{self, Color, Icon, Settings};
+use crate::action::{self, Action, Lang};
 use crate::{autostart, import, keys, winutil};
 use doc::{Act, EdKey, EdPanel, PLACES, PanelDoc, Slot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -133,6 +134,14 @@ enum Tab {
     Sets,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum IconTarget {
+    /// Значок кнопки (обычный или в слое Shift); при нескольких выделенных — у всех.
+    Key { shift: bool },
+    /// Значок свайпа в углу.
+    Slot { shift: bool, slot: Slot },
+}
+
 enum Drag {
     /// Сдвиг считается от точки захвата и округляется до шага сетки: кнопки не «прыгают».
     Move { grab: Vec2, from: Vec<(usize, [f32; 2])> },
@@ -166,6 +175,12 @@ struct Editor {
     warnings: Vec<String>,
     recording: Option<usize>,
     icon_picker: bool,
+    /// Куда ставить значок, выбранный в окне значков.
+    icon_target: IconTarget,
+    /// Правка слоя Shift кнопки вместо обычного.
+    shift_layer: bool,
+    /// Загруженные картинки-значки для холста.
+    textures: HashMap<String, Option<egui::TextureHandle>>,
     icon_filter: String,
     glyphs: Vec<char>,
     apps: Vec<String>,
@@ -201,6 +216,9 @@ impl Editor {
             warnings: Vec::new(),
             recording: None,
             icon_picker: false,
+            icon_target: IconTarget::Key { shift: false },
+            shift_layer: false,
+            textures: HashMap::new(),
             icon_filter: String::new(),
             glyphs,
             apps: Vec::new(),
@@ -283,7 +301,7 @@ impl Editor {
     }
 
     fn import(&mut self) {
-        let Some(path) = open_file_dialog() else { return };
+        let Some(path) = open_file_dialog("Импорт раскладки", "Раскладки TabletFriend и Comfort Keys", "*.yaml;*.yml;*.txt") else { return };
         match import::from_file(&path) {
             Ok(imp) => {
                 let id = (1..)
@@ -487,6 +505,25 @@ impl Editor {
         if typing {
             return;
         }
+        // Ctrl+C / X / V на холсте — кнопки целиком, в том числе между панелями.
+        let clip = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Copy => Some((false, None)),
+                egui::Event::Cut => Some((true, None)),
+                egui::Event::Paste(t) => Some((false, Some(t.clone()))),
+                _ => None,
+            })
+        });
+        match clip {
+            Some((cut, None)) if !self.selected.is_empty() => {
+                self.copy_selected(ctx);
+                if cut {
+                    self.delete_selected();
+                }
+            }
+            Some((_, Some(text))) => self.paste_keys(&text),
+            _ => {}
+        }
         if undo {
             self.undo();
         }
@@ -516,6 +553,25 @@ impl Editor {
                     k.at = [k.at[0] + dx, k.at[1] + dy];
                 }
             }
+        }
+    }
+
+    /// Выделенные кнопки — в буфер обмена (текстом TOML, его можно вставить и в файл панели).
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let text = d.copy_keys(&self.selected);
+        ctx.copy_text(text);
+        self.status = format!("Скопировано кнопок: {} — Ctrl+V вставит в любую панель", self.selected.len());
+    }
+
+    fn paste_keys(&mut self, text: &str) {
+        let Some(d) = self.doc.as_mut() else { return };
+        match d.paste_keys(text) {
+            Ok(added) => {
+                self.status = format!("Вставлено кнопок: {}", added.len());
+                self.selected = added;
+            }
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -564,6 +620,12 @@ impl Editor {
                 });
                 if let Some(id) = pick {
                     self.open(&id);
+                }
+                if ui.button("Вставить кнопки").on_hover_text("Ctrl+V: кнопки, скопированные в этой или другой панели").clicked() {
+                    match winutil::clipboard_text() {
+                        Some(text) => self.paste_keys(&text),
+                        None => self.error = Some("В буфере обмена нет текста".into()),
+                    }
                 }
                 if ui.button("+ Кнопка").on_hover_text("Добавить кнопку на свободное место (или двойной щелчок по пустому месту холста)").clicked() {
                     self.add_key_free();
@@ -652,6 +714,7 @@ impl Editor {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let theme = self.settings.values.theme.clone();
+        let shift_layer = self.shift_layer;
         let grid = self.grid;
         let Some(d) = self.doc.as_mut() else { return };
         // Копия для рисования и попадания: сами кнопки меняются ниже, по ходу перетаскивания.
@@ -715,10 +778,19 @@ impl Editor {
                 painter.rect_filled(r, CornerRadius::same(radius), color32(fill));
             }
             let text = color32(theme.text);
-            let main = k.label.clone().unwrap_or_else(|| short(&k.slot(Slot::Tap).steps));
-            if let Some(icon) = k.icon.as_deref().and_then(config::parse_icon) {
-                painter.text(r.center(), Align2::CENTER_CENTER, icon, FontId::new(cell * 0.42, icon_family()), text);
-                if k.label.is_some() {
+            // В режиме «Слой Shift» холст показывает то, что кнопка покажет при включённом Shift.
+            let shift = shift_layer;
+            let label = if shift { k.shift_label.clone().or_else(|| k.label.clone()) } else { k.label.clone() };
+            let icon = if shift { k.shift_icon.clone().or_else(|| k.icon.clone()) } else { k.icon.clone() };
+            let tap = if shift && !k.layer_slot(true, Slot::Tap).is_empty() { k.layer_slot(true, Slot::Tap) } else { k.slot(Slot::Tap) };
+            let main = label.clone().unwrap_or_else(|| short(&tap.steps));
+            if let Some(icon) = icon.as_deref() {
+                let side = r.width().min(r.height());
+                let size = k.icon_size.map(|s| s * side).unwrap_or(cell * 0.42);
+                let off = k.icon_offset.unwrap_or_default();
+                let center = r.center() + Vec2::new(off[0] * r.width(), off[1] * r.height());
+                draw_icon_egui(&painter, &mut self.textures, ui.ctx(), &self.dir, icon, center, size, text);
+                if label.is_some() {
                     painter.text(r.center_bottom() - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &main, FontId::proportional(cell * 0.2), text);
                 }
             } else {
@@ -726,12 +798,18 @@ impl Editor {
             }
             let hint = color32(theme.hint);
             for slot in [Slot::N, Slot::NE, Slot::E, Slot::SE, Slot::S, Slot::SW, Slot::W, Slot::NW] {
-                let a = k.slot(slot);
+                let a = if shift && !k.layer_slot(true, slot).is_empty() { k.layer_slot(true, slot) } else { k.slot(slot) };
                 if a.is_empty() {
                     continue;
                 }
-                let t = a.label.clone().unwrap_or_else(|| short(&a.steps));
                 let (anchor, pos) = slot_anchor(slot, r.shrink(3.0));
+                if let Some(icon) = a.icon.as_deref() {
+                    let size = cell * 0.24;
+                    let center = pos + Vec2::new(-anchor.x().to_sign() * size / 2.0, -anchor.y().to_sign() * size / 2.0);
+                    draw_icon_egui(&painter, &mut self.textures, ui.ctx(), &self.dir, icon, center, size, hint);
+                    continue;
+                }
+                let t = a.label.clone().unwrap_or_else(|| short(&a.steps));
                 painter.text(pos, anchor, t, FontId::proportional(cell * 0.2), hint);
             }
             if self.selected.contains(&i) {
@@ -921,13 +999,16 @@ impl Editor {
             return;
         }
         let mut action = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("← Панель").clicked() {
                 action = Some("back");
             }
             ui.heading(format!("Кнопка №{}", i + 1));
             if ui.button("Копия").on_hover_text("Ctrl+D").clicked() {
                 action = Some("dup");
+            }
+            if ui.button("Копировать").on_hover_text("Ctrl+C — потом Ctrl+V в этой или другой панели").clicked() {
+                action = Some("copy");
             }
             if ui.button("Удалить").on_hover_text("Del").clicked() {
                 action = Some("del");
@@ -942,6 +1023,10 @@ impl Editor {
                 self.selected = vec![d.duplicate_key(i)];
                 return;
             }
+            Some("copy") => {
+                let ctx = ui.ctx().clone();
+                return self.copy_selected(&ctx);
+            }
             Some("del") => {
                 d.remove_key(i);
                 self.selected.clear();
@@ -950,24 +1035,66 @@ impl Editor {
             _ => {}
         }
         let k = &mut d.panel.keys[i];
+        ui.horizontal(|ui| {
+            ui.label("Слой:");
+            ui.selectable_value(&mut self.shift_layer, false, "Обычный");
+            ui.selectable_value(&mut self.shift_layer, true, "С Shift");
+        });
+        let shift = self.shift_layer;
+        if shift {
+            ui.weak("Что кнопка показывает и делает, пока включён Shift. Пустое — как в обычном слое.");
+            if !(self.slot == Slot::Tap || self.slot.is_swipe()) {
+                self.slot = Slot::Tap;
+            }
+        }
+        let mut pick_icon = false;
         egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Подпись");
-            let mut label = k.label.clone().unwrap_or_default();
+            let target = if shift { &mut k.shift_label } else { &mut k.label };
+            let mut label = target.clone().unwrap_or_default();
             ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(180.0));
-            k.label = (!label.is_empty()).then_some(label);
+            *target = (!label.is_empty()).then_some(label);
             ui.end_row();
             ui.label("Значок");
             ui.horizontal(|ui| {
-                let glyph = k.icon.as_deref().and_then(config::parse_icon);
-                let text = glyph.map(|c| RichText::new(c.to_string()).family(icon_family()).size(20.0)).unwrap_or_else(|| RichText::new("выбрать…"));
-                if ui.button(text).clicked() {
-                    self.icon_picker = true;
+                let icon = if shift { &mut k.shift_icon } else { &mut k.icon };
+                if ui.button(icon_button_text(icon.as_deref())).clicked() {
+                    pick_icon = true;
                 }
-                if k.icon.is_some() && ui.small_button("✕").clicked() {
-                    k.icon = None;
+                if icon.is_some() && ui.small_button("✕").on_hover_text("Убрать значок").clicked() {
+                    *icon = None;
                 }
             });
             ui.end_row();
+            if k.icon.is_some() || k.shift_icon.is_some() {
+                ui.label("Размер значка");
+                ui.horizontal(|ui| {
+                    let mut own = k.icon_size.is_some();
+                    ui.checkbox(&mut own, "свой");
+                    if own {
+                        ui.add(egui::Slider::new(k.icon_size.get_or_insert(0.5), 0.1..=1.5).text("кнопки"));
+                    } else {
+                        k.icon_size = None;
+                    }
+                });
+                ui.end_row();
+                ui.label("Сдвиг значка");
+                ui.horizontal(|ui| {
+                    let off = k.icon_offset.get_or_insert([0.0, 0.0]);
+                    ui.add(egui::DragValue::new(&mut off[0]).range(-0.5..=0.5).speed(0.005).fixed_decimals(2).prefix("→ "));
+                    ui.add(egui::DragValue::new(&mut off[1]).range(-0.5..=0.5).speed(0.005).fixed_decimals(2).prefix("↓ "));
+                    if ui.small_button("0").on_hover_text("По центру").clicked() {
+                        *off = [0.0, 0.0];
+                    }
+                    if *off == [0.0, 0.0] {
+                        k.icon_offset = None;
+                    }
+                });
+                ui.end_row();
+            }
+            if shift {
+                return;
+            }
             ui.label("Место (столбец, строка)");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut k.at[0]).range(0.0..=100.0).speed(0.01).fixed_decimals(2));
@@ -998,28 +1125,46 @@ impl Editor {
             });
             ui.end_row();
         });
-        ui.checkbox(&mut k.repeat, "Повторять, пока кнопку держат (вместо долгого нажатия)");
+        if pick_icon {
+            self.icon_target = IconTarget::Key { shift };
+            self.icon_picker = true;
+        }
+        if !shift {
+            ui.checkbox(&mut k.repeat, "Повторять, пока кнопку держат (вместо долгого нажатия)");
+        }
 
         ui.add_space(8.0);
-        ui.heading("Действия");
+        ui.heading(if shift { "Действия с Shift" } else { "Действия" });
         ui.weak("Центр — нажатие, по краям — свайпы в эту сторону.");
         let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
         egui::Grid::new("slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, k, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    slot_button(ui, k.layer_slot(shift, slot), slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
+        if shift {
+            ui.separator();
+            let slot = self.slot;
+            ui.strong(format!("{} (с Shift)", slot.title()));
+            let mut want_icon = false;
+            action_editor(ui, k.layer_slot_mut(true, slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+            if want_icon {
+                self.icon_target = IconTarget::Slot { shift: true, slot };
+                self.icon_picker = true;
+            }
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw] {
-                slot_button(ui, k, slot, &mut self.slot, Vec2::new(108.0, 28.0));
+                slot_button(ui, k.slot(slot), slot, &mut self.slot, Vec2::new(108.0, 28.0));
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, k, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                slot_button(ui, k.slot(slot), slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         if k.has_slider() {
@@ -1047,7 +1192,12 @@ impl Editor {
             }
             _ => {}
         }
-        action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording);
+        let mut want_icon = false;
+        action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+        if want_icon {
+            self.icon_target = IconTarget::Slot { shift: false, slot };
+            self.icon_picker = true;
+        }
     }
 
     /// Свойства сразу нескольких кнопок. Показываются значения первой; изменённое поле
@@ -1068,6 +1218,9 @@ impl Editor {
             if ui.button("Копии").on_hover_text("Ctrl+D").clicked() {
                 action = Some("dup");
             }
+            if ui.button("Копировать").on_hover_text("Ctrl+C — потом Ctrl+V в этой или другой панели").clicked() {
+                action = Some("copy");
+            }
             if ui.button("Удалить").on_hover_text("Del").clicked() {
                 action = Some("del");
             }
@@ -1075,6 +1228,10 @@ impl Editor {
         match action {
             Some("back") => return self.selected.clear(),
             Some("dup") => return self.duplicate_selected(),
+            Some("copy") => {
+                let ctx = ui.ctx().clone();
+                return self.copy_selected(&ctx);
+            }
             Some("del") => return self.delete_selected(),
             _ => {}
         }
@@ -1130,6 +1287,7 @@ impl Editor {
             ui.label("Значок");
             ui.horizontal(|ui| {
                 if ui.button("задать всем…").clicked() {
+                    self.icon_target = IconTarget::Key { shift: false };
                     self.icon_picker = true;
                 }
                 if ui.button("убрать").clicked() {
@@ -1175,14 +1333,14 @@ impl Editor {
         egui::Grid::new("multi_slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, &proto, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    slot_button(ui, proto.slot(slot), slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw, Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, &proto, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                slot_button(ui, proto.slot(slot), slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         ui.separator();
@@ -1191,7 +1349,12 @@ impl Editor {
         if differs(&|k| format!("{:?}", k.slot(slot))) {
             ui.weak("У выделенных кнопок здесь разные действия.");
         }
-        action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording);
+        let mut want_icon = false;
+        action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+        if want_icon {
+            self.icon_target = IconTarget::Slot { shift: false, slot };
+            self.icon_picker = true;
+        }
         // Пустая строка-заготовка в редакторе действия — не изменение: иначе стёрлись бы чужие действия.
         if filled(proto.slot(slot)) == filled(orig.slot(slot)) {
             *proto.slot_mut(slot) = orig.slot(slot).clone();
@@ -1231,33 +1394,86 @@ impl Editor {
 
     fn icon_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        let mut chosen = None;
-        egui::Window::new("Значок").open(&mut open).default_width(520.0).show(ctx, |ui| {
+        let mut chosen: Option<String> = None;
+        let names: HashMap<u32, &str> = ICON_NAMES
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(c, n)| Some((u32::from_str_radix(c, 16).ok()?, n)))
+            .collect();
+        let title = match self.icon_target {
+            IconTarget::Key { shift: false } => "Значок кнопки".to_string(),
+            IconTarget::Key { shift: true } => "Значок кнопки при Shift".to_string(),
+            IconTarget::Slot { slot, shift } => format!("Значок: {}{}", slot.title(), if shift { " (Shift)" } else { "" }),
+        };
+        egui::Window::new(title).id(egui::Id::unique("icon_window")).open(&mut open).default_width(560.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Код:");
-                ui.add(egui::TextEdit::singleline(&mut self.icon_filter).hint_text("E8C8").desired_width(80.0));
-            });
-            ui.label("Часто нужные:");
-            ui.horizontal_wrapped(|ui| {
-                for (code, name) in POPULAR_ICONS {
-                    let c = char::from_u32(*code).unwrap_or(' ');
-                    if ui.button(RichText::new(c.to_string()).family(icon_family()).size(22.0)).on_hover_text(*name).clicked() {
-                        chosen = Some(c);
+                ui.label("Поиск:");
+                ui.add(egui::TextEdit::singleline(&mut self.icon_filter).hint_text("копировать, copy, стрелка, E8C8").desired_width(260.0));
+                if ui.button("Своя картинка…").on_hover_text("PNG, JPG, ICO, BMP — файл скопируется в папку icons настроек").clicked()
+                    && let Some(path) = open_file_dialog("Своя картинка для значка", "Картинки", "*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif")
+                {
+                    match import_icon_file(&self.dir, &path) {
+                        Ok(rel) => chosen = Some(rel),
+                        Err(e) => self.error = Some(format!("Картинка не добавлена: {e}")),
                     }
                 }
             });
+            // Уже добавленные свои картинки.
+            let mine: Vec<String> = std::fs::read_dir(self.dir.join("icons"))
+                .map(|rd| rd.filter_map(|e| e.ok()).map(|e| format!("icons/{}", e.file_name().to_string_lossy())).collect())
+                .unwrap_or_default();
+            if !mine.is_empty() {
+                ui.label("Свои картинки:");
+                ui.horizontal_wrapped(|ui| {
+                    for rel in &mine {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let fill = if resp.hovered() { Color32::from_gray(70) } else { Color32::from_gray(45) };
+                            ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+                            draw_icon_egui(ui.painter(), &mut self.textures, ctx, &self.dir, rel, rect.center(), 30.0, Color32::WHITE);
+                        }
+                        if resp.on_hover_text(rel).clicked() {
+                            chosen = Some(rel.clone());
+                        }
+                    }
+                });
+            }
+            let query = self.icon_filter.clone();
+            if query.trim().is_empty() {
+                ui.label("Часто нужные:");
+                ui.horizontal_wrapped(|ui| {
+                    for (code, name) in POPULAR_ICONS {
+                        let c = char::from_u32(*code).unwrap_or(' ');
+                        if ui.button(RichText::new(c.to_string()).family(icon_family()).size(22.0)).on_hover_text(*name).clicked() {
+                            chosen = Some(format!("{code:04X}"));
+                        }
+                    }
+                });
+            }
             ui.separator();
-            let filter = self.icon_filter.trim().to_uppercase();
-            let list: Vec<char> = self.glyphs.iter().copied().filter(|c| filter.is_empty() || format!("{:04X}", *c as u32).contains(&filter)).collect();
+            let list: Vec<char> = self
+                .glyphs
+                .iter()
+                .copied()
+                .filter(|c| {
+                    let code = *c as u32;
+                    let ru = POPULAR_ICONS.iter().find(|(p, _)| *p == code).map(|(_, n)| *n).unwrap_or("");
+                    icon_matches(&query, code, names.get(&code).copied().unwrap_or(""))
+                        || (!ru.is_empty() && ru.to_lowercase().contains(&query.trim().to_lowercase()))
+                })
+                .collect();
+            ui.weak(format!("Найдено: {}", list.len()));
             let per_row = 12;
             let rows = list.len().div_ceil(per_row);
             egui::ScrollArea::vertical().max_height(380.0).show_rows(ui, 36.0, rows, |ui, range| {
                 for r in range {
                     ui.horizontal(|ui| {
                         for c in list.iter().skip(r * per_row).take(per_row) {
+                            let code = *c as u32;
                             let b = egui::Button::new(RichText::new(c.to_string()).family(icon_family()).size(22.0)).min_size(Vec2::splat(36.0));
-                            if ui.add(b).on_hover_text(format!("{:04X}", *c as u32)).clicked() {
-                                chosen = Some(*c);
+                            let hint = format!("{code:04X} {}", names.get(&code).copied().unwrap_or(""));
+                            if ui.add(b).on_hover_text(hint).clicked() {
+                                chosen = Some(format!("{code:04X}"));
                             }
                         }
                     });
@@ -1267,12 +1483,14 @@ impl Editor {
                 ui.weak("Шрифт значков Windows не найден.");
             }
         });
-        if let Some(c) = chosen {
-            // Значок получают все выделенные кнопки.
+        if let Some(icon) = chosen {
             if let Some(d) = self.doc.as_mut() {
                 for &i in &self.selected {
-                    if let Some(k) = d.panel.keys.get_mut(i) {
-                        k.icon = Some(format!("{:04X}", c as u32));
+                    let Some(k) = d.panel.keys.get_mut(i) else { continue };
+                    match self.icon_target {
+                        IconTarget::Key { shift: false } => k.icon = Some(icon.clone()),
+                        IconTarget::Key { shift: true } => k.shift_icon = Some(icon.clone()),
+                        IconTarget::Slot { shift, slot } => k.layer_slot_mut(shift, slot).icon = Some(icon.clone()),
                     }
                 }
             }
@@ -1308,8 +1526,7 @@ impl Editor {
 }
 
 /// Кнопка места действия в сетке 3×3: подпись — само действие.
-fn slot_button(ui: &mut egui::Ui, k: &EdKey, slot: Slot, current: &mut Slot, size: Vec2) {
-    let a = k.slot(slot);
+fn slot_button(ui: &mut egui::Ui, a: &Act, slot: Slot, current: &mut Slot, size: Vec2) {
     let arrow = match slot {
         Slot::Tap => "●",
         Slot::Long => "⏱",
@@ -1334,7 +1551,7 @@ fn slot_button(ui: &mut egui::Ui, k: &EdKey, slot: Slot, current: &mut Slot, siz
 }
 
 /// Редактор цепочки шагов одного действия.
-fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut Option<usize>) {
+fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut Option<usize>, want_icon: &mut bool) {
     if a.steps.is_empty() {
         a.steps.push(String::new());
     }
@@ -1430,10 +1647,19 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
             ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(120.0));
             a.label = (!label.is_empty()).then_some(label);
         });
+        ui.horizontal(|ui| {
+            ui.label("Значок в углу:");
+            if ui.button(icon_button_text(a.icon.as_deref())).clicked() {
+                *want_icon = true;
+            }
+            if a.icon.is_some() && ui.small_button("✕").on_hover_text("Убрать значок").clicked() {
+                a.icon = None;
+            }
+        });
     }
     ui.add_space(4.0);
     ui.collapsing("Что можно написать", |ui| {
-        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\npanels, lang, menu, move, hide, edit — служебные");
+        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\npanels, menu, move, hide, edit — служебные");
     });
 }
 
@@ -1447,7 +1673,9 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("set:", "Включить набор панелей"),
     ("run:", "Запустить программу или команду"),
     ("wait:200", "Пауза"),
-    ("lang", "Сменить язык"),
+    ("lang", "Следующий язык"),
+    ("lang:prev", "Предыдущий язык"),
+    ("lang:en", "Конкретный язык (en, ru, uk…)"),
     ("panels", "Спрятать / вернуть панели"),
     ("menu", "Меню программы"),
     ("move", "Перетаскивать панель (для долгого)"),
@@ -1528,7 +1756,9 @@ fn pretty(step: &str) -> String {
         Ok(Action::Keys(v) | Action::Hold(v) | Action::Press(v) | Action::Release(v)) => combo(&v),
         Ok(Action::Sticky(vk) | Action::Toggle(vk)) => one(vk),
         Ok(Action::Text(t)) => format!("«{}»", t.trim()),
-        Ok(Action::NextLanguage) => "Язык".into(),
+        Ok(Action::Language(Lang::Next)) => "Язык▸".into(),
+        Ok(Action::Language(Lang::Prev)) => "◂Язык".into(),
+        Ok(Action::Language(Lang::Code(c))) => c,
         Ok(Action::TogglePanels) => "⌨".into(),
         Ok(Action::Menu) => "☰".into(),
         Ok(Action::Move) => "✥".into(),
@@ -1637,21 +1867,22 @@ const LOWER: &[(&str, &str)] = &[
     ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"),
 ];
 
-/// Стандартное окно Windows «Открыть файл».
-fn open_file_dialog() -> Option<PathBuf> {
+/// Стандартное окно Windows «Открыть файл»: заголовок, название фильтра и маски (`*.png;*.jpg`).
+fn open_file_dialog(title: &str, filter_name: &str, filter: &str) -> Option<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
-    use windows::core::w;
+    use windows::core::{HSTRING, PCWSTR, w};
+    let (title, name, spec) = (HSTRING::from(title), HSTRING::from(filter_name), HSTRING::from(filter));
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filters = [
-            COMDLG_FILTERSPEC { pszName: w!("Раскладки TabletFriend и Comfort Keys"), pszSpec: w!("*.yaml;*.yml;*.txt") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) },
             COMDLG_FILTERSPEC { pszName: w!("Все файлы"), pszSpec: w!("*.*") },
         ];
         dlg.SetFileTypes(&filters).ok()?;
-        let _ = dlg.SetTitle(w!("Импорт раскладки"));
+        let _ = dlg.SetTitle(&title);
         dlg.Show(None).ok()?;
         let item = dlg.GetResult().ok()?;
         let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -1661,6 +1892,135 @@ fn open_file_dialog() -> Option<PathBuf> {
     }
 }
 
+/// Копирует картинку в папку `icons` настроек и возвращает путь для поля `icon` (`icons/имя.png`).
+fn import_icon_file(dir: &Path, src: &Path) -> Result<String, String> {
+    let icons = dir.join("icons");
+    std::fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("нет имени файла")?;
+    // Уже лежит в icons — просто ссылаемся на него.
+    if src.parent().is_some_and(|p| p.canonicalize().ok() == icons.canonicalize().ok()) {
+        return Ok(format!("icons/{name}"));
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (name.clone(), String::new()),
+    };
+    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    for n in 1.. {
+        let file = if n == 1 { name.clone() } else { format!("{stem}-{n}{ext}") };
+        let dst = icons.join(&file);
+        match std::fs::read(&dst) {
+            Ok(existing) if existing == bytes => return Ok(format!("icons/{file}")),
+            Ok(_) => continue,
+            Err(_) => {
+                std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
+                return Ok(format!("icons/{file}"));
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Подпись кнопки выбора значка: сам значок, имя картинки или «выбрать…».
+fn icon_button_text(icon: Option<&str>) -> RichText {
+    match icon.and_then(config::parse_icon) {
+        Some(Icon::Glyph(c)) => RichText::new(c.to_string()).family(icon_family()).size(20.0),
+        Some(Icon::Image(p)) => RichText::new(format!("🖼 {}", p.rsplit(['/', '\\']).next().unwrap_or(&p))),
+        None => RichText::new("выбрать…"),
+    }
+}
+
+/// Значок на холсте: символ шрифта значков или картинка (из папки настроек), по центру `center`.
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_egui(
+    painter: &egui::Painter,
+    textures: &mut HashMap<String, Option<egui::TextureHandle>>,
+    ctx: &egui::Context,
+    dir: &Path,
+    icon: &str,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    match config::parse_icon(icon) {
+        Some(Icon::Glyph(c)) => {
+            painter.text(center, Align2::CENTER_CENTER, c, FontId::new(size.max(1.0), icon_family()), color);
+        }
+        Some(Icon::Image(path)) => {
+            let tex = textures
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let (w, h, px) = winutil::load_rgba(&dir.join(&path))?;
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+                    Some(ctx.load_texture(path.clone(), img, egui::TextureOptions::LINEAR))
+                })
+                .clone();
+            let Some(tex) = tex else {
+                painter.text(center, Align2::CENTER_CENTER, "?", FontId::proportional(size.max(1.0)), color);
+                return;
+            };
+            let [w, h] = tex.size();
+            let k = size / w.max(h).max(1) as f32;
+            let rect = Rect::from_center_size(center, Vec2::new(w as f32 * k, h as f32 * k));
+            painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {}
+    }
+}
+
+/// Названия значков Segoe Fluent Icons (код и английское имя) — для поиска.
+const ICON_NAMES: &str = include_str!("icon_names.txt");
+
+/// Русские слова для поиска значков → части английских названий.
+const RU_ICON_WORDS: &[(&str, &str)] = &[
+    ("копир", "copy"), ("встав", "paste"), ("выреза", "cut"), ("выдел", "select"), ("отмен", "undo|cancel"),
+    ("повтор", "redo|repeat"), ("сохран", "save"), ("удал", "delete"), ("корзин", "delete|recycle"), ("поиск", "search|find"),
+    ("найти", "find|search"), ("увелич", "zoomin|zoom"), ("уменьш", "zoomout"), ("масштаб", "zoom"), ("каранд", "pencil|edit"),
+    ("ручк", "pen|edit"), ("перо", "pen|ink"), ("кист", "brush|paint"), ("ласт", "erase"), ("рисов", "draw|paint|ink"),
+    ("поворот", "rotate"), ("поверн", "rotate"), ("обрез", "crop"), ("отраз", "flip"), ("жирн", "bold"), ("курсив", "italic"),
+    ("подчер", "underline"), ("шрифт", "font"), ("текст", "font|text"), ("список", "list|bullet"), ("выравн", "align"),
+    ("плюс", "add"), ("добав", "add"), ("минус", "remove"), ("убра", "remove"), ("готов", "accept|checkmark|completed"),
+    ("галоч", "checkmark|accept"), ("крест", "cancel|clear|close"), ("закры", "close|chromeclose"), ("назад", "back"),
+    ("вперед", "forward"), ("вперёд", "forward"), ("вверх", "up"), ("вниз", "down"), ("влево", "left"), ("вправо", "right"),
+    ("стрел", "arrow|chevron|caret"), ("обнов", "refresh|sync"), ("играть", "play"), ("воспроиз", "play"), ("пауз", "pause"),
+    ("стоп", "stop"), ("следующ", "next"), ("предыдущ", "previous"), ("громк", "volume"), ("звук", "volume|speaker|audio"),
+    ("тиш", "mute"), ("музык", "music|audio"), ("видео", "video"), ("камер", "camera"), ("фото", "photo|picture|camera"),
+    ("картин", "picture|photo|image"), ("клавиат", "keyboard"), ("мыш", "mouse"), ("настрой", "setting"), ("шестер", "setting"),
+    ("дом", "home"), ("почт", "mail"), ("письм", "mail"), ("ссылк", "link"), ("папк", "folder"), ("файл", "document|page|file"),
+    ("документ", "document"), ("калькул", "calculator"), ("печат", "print"), ("принтер", "print"), ("закреп", "pin"),
+    ("замок", "lock"), ("заблок", "lock|blocked"), ("ключ", "permission|key"), ("календ", "calendar"), ("час", "clock|time"),
+    ("время", "clock|time"), ("будильн", "alarm"), ("человек", "contact|people|person"), ("пользоват", "contact|person"),
+    ("сердц", "heart"), ("звезд", "favorite|star"), ("избран", "favorite"), ("флаг", "flag"), ("язык", "language|globe|keyboard"),
+    ("глобус", "globe|world"), ("мир", "globe|world"), ("облак", "cloud"), ("загруз", "download|upload"), ("скача", "download"),
+    ("свет", "brightness|light"), ("ярк", "brightness"), ("солн", "sunny|brightness"), ("лун", "moon|quiet"), ("инфо", "info"),
+    ("вопрос", "help|unknown"), ("справк", "help"), ("предупр", "warning"), ("ошибк", "error"), ("сообщ", "message|chat"),
+    ("чат", "chat|message"), ("микроф", "microphone"), ("наушн", "headphone"), ("динам", "speaker|volume"), ("телефон", "phone"),
+    ("сеть", "network|wifi"), ("батар", "battery"), ("питан", "power"), ("выключ", "power|shutdown"), ("экран", "screen|display|monitor"),
+    ("монитор", "display|monitor|tv"), ("окн", "window"), ("меню", "menu|more"), ("карт", "map"), ("место", "location|pin|map"),
+    ("магаз", "shop|store"), ("корзинка", "shopping"), ("подарок", "gift"), ("игр", "game"), ("лампоч", "lightbulb"),
+    ("молни", "lightning|flash"), ("вспыш", "flash"), ("линейк", "ruler"), ("сетк", "grid|tiles"), ("слои", "layer|stack"),
+    ("слой", "layer"), ("цвет", "color"), ("палитр", "color|palette"), ("пипетк", "eyedropper|color"), ("заливк", "fill|bucket"),
+    ("форм", "shape"), ("квадрат", "square|checkbox"), ("круг", "circle|radio"), ("рамк", "frame|border"), ("таблиц", "table|grid"),
+    ("код", "code"), ("терминал", "commandprompt|console"), ("консол", "commandprompt"), ("смайл", "emoji"), ("лайк", "like"),
+    ("отправ", "send"), ("поделит", "share"), ("скрепк", "attach"), ("вложен", "attach"), ("скриншот", "screenshot|camera"),
+    ("перемест", "move|drag"), ("тащ", "drag"), ("развер", "fullscreen|maximize"), ("сверн", "minimize"), ("полный экран", "fullscreen"),
+];
+
+/// Подходит ли значок под запрос: код, английское название или русское слово.
+fn icon_matches(query: &str, code: u32, name: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let name = name.to_lowercase();
+    if format!("{code:04x}").contains(&q) || name.contains(&q) {
+        return true;
+    }
+    RU_ICON_WORDS
+        .iter()
+        .filter(|(ru, _)| ru.starts_with(&q) || q.starts_with(ru))
+        .any(|(_, en)| en.split('|').any(|e| name.contains(e)))
+}
 // --- Настройки ---------------------------------------------------------------------------------
 
 /// settings.toml: значения для виджетов и сам документ, чтобы сохранять комментарии.

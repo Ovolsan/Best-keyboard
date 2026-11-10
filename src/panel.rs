@@ -1,7 +1,7 @@
 //! Окно панели: расположение кнопок, касания и отрисовка.
 
-use crate::action::Action;
-use crate::config::{Color, KeyDef, PanelDef, Theme};
+use crate::action::{Action, Lang};
+use crate::config::{Color, Icon, KeyDef, PanelDef, Theme};
 use crate::gesture::{Circle, Dir};
 use crate::keys::{self, Labels};
 use crate::render::{Align, Gfx, Painter, Rect, Surface, TextStyle};
@@ -125,6 +125,10 @@ impl Panel {
             .or_else(|| (0..n).find(|&i| self.key_rect(i).inset(-half_gap).contains(fx, fy)))
     }
 
+    pub fn clear_images(&self) {
+        self.surface.clear_images();
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.touches.iter().any(|t| t.phase == Phase::Dragging)
     }
@@ -185,15 +189,25 @@ impl Panel {
             Some(Phase::Circled(cw)) => key.circle(cw).map(|a| circle_label(&a, v)),
             _ => None,
         };
-        let auto = || if key.icon.is_some() { String::new() } else { auto_label(&key.tap, v, false) };
-        let label = circled.unwrap_or_else(|| key.label.clone().unwrap_or_else(auto));
+        // Пока включён Shift, кнопка показывает свой слой Shift (если он задан).
+        let shift = v.labels.shift;
+        let layer = key.shift.as_deref().filter(|_| shift);
+        let (tap, _) = key.tap_for(shift);
+        let icon = layer.and_then(|l| l.icon.clone()).or_else(|| key.icon.clone()).filter(|_| circled.is_none());
+        let own_label = layer.and_then(|l| l.label.clone()).or_else(|| key.label.clone());
+        let auto = || if icon.is_some() { String::new() } else { auto_label(tap, v, false) };
+        let label = circled.unwrap_or_else(|| own_label.unwrap_or_else(auto));
         let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
-        let hints: Vec<(Dir, String, bool)> = Dir::ALL
+        let hints: Vec<Hint> = Dir::ALL
             .into_iter()
             .filter_map(|d| {
-                if let Some(s) = key.swipe(d) {
-                    let text = s.label.clone().unwrap_or_else(|| auto_label(&s.actions, v, true));
-                    return Some((d, text, swiping == Some(d)));
+                if let Some((s, _)) = key.swipe_for(d, shift) {
+                    let text = match (&s.label, &s.icon) {
+                        (Some(l), _) => l.clone(),
+                        (None, Some(_)) => String::new(),
+                        (None, None) => auto_label(&s.actions, v, true),
+                    };
+                    return Some(Hint { dir: d, text, icon: s.icon.clone(), active: swiping == Some(d) });
                 }
                 // Стрелки по краям показывают, что клавиша — слайдер.
                 let sl = key.slider.as_ref()?;
@@ -204,7 +218,7 @@ impl Panel {
                     Dir::S => ("▾", false, &sl.down),
                     _ => return None,
                 };
-                (!actions.is_empty()).then(|| (d, arrow.to_string(), sliding == Some(horizontal)))
+                (!actions.is_empty()).then(|| Hint { dir: d, text: arrow.to_string(), icon: None, active: sliding == Some(horizontal) })
             })
             .collect();
         KeyLook {
@@ -217,7 +231,9 @@ impl Panel {
             hint_size: (u * 0.24).min(rect.h() * 0.28) * if key.round { 0.8 } else { 1.0 },
             hints,
             bold: v.bold,
-            icon: key.icon.filter(|_| !matches!(phase, Some(Phase::Circled(_)))),
+            icon,
+            icon_size: key.icon_size,
+            icon_offset: key.icon_offset,
         }
     }
 }
@@ -229,10 +245,43 @@ struct KeyLook {
     text: Color,
     label: String,
     label_size: f32,
-    hints: Vec<(Dir, String, bool)>,
+    hints: Vec<Hint>,
     hint_size: f32,
     bold: bool,
-    icon: Option<char>,
+    icon: Option<Icon>,
+    icon_size: Option<f32>,
+    icon_offset: [f32; 2],
+}
+
+/// Подпись свайпа в углу кнопки: текст и/или значок.
+struct Hint {
+    dir: Dir,
+    text: String,
+    icon: Option<Icon>,
+    active: bool,
+}
+
+/// Значок в прямоугольнике: символ шрифта значков размером `size` или картинка, вписанная в квадрат `size`.
+fn draw_icon(p: &Painter, icon: &Icon, r: Rect, size: f32, h: Align, v: Align, color: Color) {
+    match icon {
+        Icon::Glyph(c) => {
+            let style = TextStyle { size, bold: false, h, v, color, max_w: r.w(), max_h: r.h(), icon: true };
+            p.text(&c.to_string(), r, &style);
+        }
+        Icon::Image(path) => {
+            let x = match h {
+                Align::Start => r.l,
+                Align::Center => (r.l + r.r - size) / 2.0,
+                Align::End => r.r - size,
+            };
+            let y = match v {
+                Align::Start => r.t,
+                Align::Center => (r.t + r.b - size) / 2.0,
+                Align::End => r.b - size,
+            };
+            p.image(path, Rect { l: x, t: y, r: x + size, b: y + size });
+        }
+    }
 }
 
 fn label_size(key: &KeyDef, label: &str, u: f32, rect: Rect, has_hints: bool) -> f32 {
@@ -257,35 +306,43 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
     let inset = if it.round { it.rect.w().min(it.rect.h()) * 0.17 } else { it.hint_size * 0.3 };
     let inner = it.rect.inset(inset);
     let align = [Align::Start, Align::Center, Align::End];
-    for (d, s, active) in &it.hints {
-        let (col, row) = d.grid();
+    for hint in &it.hints {
+        let (col, row) = hint.dir.grid();
+        let (h, v) = (align[(col + 1) as usize], align[(row + 1) as usize]);
+        let size = if hint.active { it.hint_size * 1.3 } else { it.hint_size };
+        let color = if hint.active { t.hint_active } else { t.hint };
+        if let Some(icon) = &hint.icon {
+            draw_icon(p, icon, inner, size * 1.25, h, v, color);
+            continue;
+        }
         let style = TextStyle {
-            size: if *active { it.hint_size * 1.3 } else { it.hint_size },
-            bold: *active || it.bold,
-            h: align[(col + 1) as usize],
-            v: align[(row + 1) as usize],
-            color: if *active { t.hint_active } else { t.hint },
+            size,
+            bold: hint.active || it.bold,
+            h,
+            v,
+            color,
             max_w: inner.w() * if col == 0 { 0.6 } else if it.round { 0.3 } else { 0.4 },
             max_h: inner.h() * 0.45,
             icon: false,
         };
-        p.text(s, inner, &style);
+        p.text(&hint.text, inner, &style);
     }
     // Основная подпись отодвигается от подписей свайпов сверху или снизу.
-    let top = it.hints.iter().any(|(d, _, _)| d.grid().1 < 0);
-    let bottom = it.hints.iter().any(|(d, _, _)| d.grid().1 > 0);
+    let top = it.hints.iter().any(|h| h.dir.grid().1 < 0);
+    let bottom = it.hints.iter().any(|h| h.dir.grid().1 > 0);
     let shift = match (top, bottom) {
         (true, false) => it.hint_size * 0.35,
         (false, true) => -it.hint_size * 0.35,
         _ => 0.0,
     };
-    let sides = it.hints.iter().any(|(d, _, _)| d.grid().0 != 0);
+    let sides = it.hints.iter().any(|h| h.dir.grid().0 != 0);
     let mut rect = Rect { t: it.rect.t + shift, b: it.rect.b + shift, ..it.rect };
     let mut label_size = it.label_size;
-    if let Some(icon) = it.icon {
-        // Значок сверху, подпись (если есть) мелко под ним.
-        let (icon_rect, size) = if it.label.is_empty() {
-            (rect, it.rect.w().min(it.rect.h()) * 0.5)
+    if let Some(icon) = &it.icon {
+        // Значок сверху, подпись (если есть) мелко под ним. Свой размер и сдвиг — из настроек кнопки.
+        let side = it.rect.w().min(it.rect.h());
+        let (mut icon_rect, auto) = if it.label.is_empty() {
+            (rect, side * 0.5)
         } else {
             let split = rect.t + rect.h() * 0.62;
             let icon_rect = Rect { b: split, ..rect };
@@ -293,17 +350,16 @@ fn draw_key(p: &Painter, it: &KeyLook, t: &Theme, radius: f32) {
             label_size = label_size.min(rect.h() * 0.8);
             (icon_rect, it.rect.w().min(icon_rect.h()) * 0.62)
         };
-        let style = TextStyle {
-            size,
-            bold: false,
-            h: Align::Center,
-            v: Align::Center,
-            color: it.text,
-            max_w: it.rect.w() * 0.9,
-            max_h: icon_rect.h(),
-            icon: true,
-        };
-        p.text(&icon.to_string(), icon_rect, &style);
+        let size = it.icon_size.map(|s| s * side).unwrap_or(auto);
+        let (dx, dy) = (it.icon_offset[0] * it.rect.w(), it.icon_offset[1] * it.rect.h());
+        icon_rect = Rect { l: icon_rect.l + dx, r: icon_rect.r + dx, t: icon_rect.t + dy, b: icon_rect.b + dy };
+        if it.icon_size.is_some() {
+            // Заданный размер — не ужимаем по высоте половины кнопки.
+            let c = ((icon_rect.l + icon_rect.r) / 2.0, (icon_rect.t + icon_rect.b) / 2.0);
+            let half = size.max(icon_rect.h()) / 2.0;
+            icon_rect = Rect { t: c.1 - half, b: c.1 + half, ..icon_rect };
+        }
+        draw_icon(p, icon, icon_rect, size, Align::Center, Align::Center, it.text);
     }
     let style = TextStyle {
         size: label_size,
@@ -358,7 +414,9 @@ fn auto_label(actions: &[Action], v: &View, hint: bool) -> String {
         }
         Action::Set(name) => name.clone(),
         Action::Edit => "✎".into(),
-        Action::NextLanguage => v.labels.lang.clone(),
+        Action::Language(Lang::Next) => v.labels.lang.clone(),
+        Action::Language(Lang::Prev) => format!("◂{}", v.labels.lang),
+        Action::Language(Lang::Code(code)) => code.clone(),
         Action::TogglePanels => "⌨".into(),
         Action::Menu => "☰".into(),
         Action::Move => "✥".into(),

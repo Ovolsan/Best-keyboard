@@ -4,7 +4,7 @@
 //! если оно уже занято (Windows прислала сообщение изнутри другого обработчика),
 //! сообщение уходит обработчику по умолчанию.
 
-use crate::action::Action;
+use crate::action::{Action, Lang};
 use crate::autostart;
 use crate::winutil;
 use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
@@ -25,12 +25,13 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::GlobalAddAtomW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayoutList, HKL, ReleaseCapture, SetCapture, VK_SHIFT};
 use windows::Win32::UI::Input::Pointer::{EnableMouseInPointer, GetPointerType};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
@@ -69,7 +70,9 @@ const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
 const TABLET_FLAGS: u32 = 0x0000_0001 | 0x0000_0008 | 0x0000_0010 | 0x0001_0000 | 0x0008_0000 | 0x0010_0000;
 const PA_NOACTIVATE: isize = 3;
 const INPUTLANGCHANGE_FORWARD: usize = 0x2;
+const INPUTLANGCHANGE_BACKWARD: usize = 0x4;
 const HKL_NEXT: isize = 1;
+const HKL_PREV: isize = 0;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // Флаги указателя в старшем слове wParam.
@@ -111,6 +114,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // COM нужен декодеру картинок-значков (WIC).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Мышь, перо и палец приходят одинаковыми сообщениями WM_POINTER*.
         EnableMouseInPointer(true)?;
 
@@ -216,6 +221,7 @@ impl App {
         let loaded = config::load(&dir);
         errors.extend(loaded.errors);
         let gfx = Gfx::new(&loaded.settings.font)?;
+        gfx.set_base(&dir);
         let tray = Tray::new(main, WM_APP_TRAY, &gfx);
         let pid = unsafe { GetCurrentProcessId() };
         PEN_GESTURES_OFF.store(!loaded.settings.pen_windows_gestures, Ordering::Relaxed);
@@ -542,6 +548,7 @@ impl App {
     }
 
     fn pointer_move(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
+        let shift = self.shift_on();
         let s = &self.settings;
         let p = &mut self.panels[i];
         let unit = p.def.unit * p.k();
@@ -598,7 +605,7 @@ impl App {
                         t.slide = Some((horizontal, start));
                         (Phase::Sliding, None)
                     }
-                    _ if far && def.has_swipes() => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe(d).is_some())),
+                    _ if far && def.has_swipes_for(shift) => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe_for(d, shift).is_some())),
                     _ => (Phase::Pressed, None),
                 };
                 if phase != t.phase || dir != t.dir {
@@ -657,6 +664,8 @@ impl App {
     }
 
     fn pointer_up(&mut self, i: usize, id: u32, flags: u32) {
+        let shift = self.shift_on();
+        let mut layer = false;
         let p = &mut self.panels[i];
         let Some(n) = p.touches.iter().position(|t| t.id == id) else { return };
         let t = p.touches.remove(n);
@@ -679,14 +688,18 @@ impl App {
                     // Без свайпов кнопка ведёт себя как обычная: отпустил за её пределами — отмена.
                     let slack = p.def.gap * p.k();
                     let inside = p.key_rect(k).inset(-slack).contains((t.last.0 - p.pos.0) as f32, (t.last.1 - p.pos.1) as f32);
-                    if inside || def.has_swipes() {
-                        todo = def.tap.clone();
+                    if inside || def.has_swipes_for(shift) {
+                        let (tap, from_layer) = def.tap_for(shift);
+                        (todo, layer) = (tap.to_vec(), from_layer);
                     }
                 }
                 Phase::Swiping => {
-                    todo = match t.dir.and_then(|d| def.swipe(d)) {
-                        Some(s) => s.actions.clone(),
-                        None => def.tap.clone(),
+                    (todo, layer) = match t.dir.and_then(|d| def.swipe_for(d, shift)) {
+                        Some((s, from_layer)) => (s.actions.clone(), from_layer),
+                        None => {
+                            let (tap, from_layer) = def.tap_for(shift);
+                            (tap.to_vec(), from_layer)
+                        }
                     };
                 }
                 Phase::Circled(cw) => todo = def.circle(cw).unwrap_or_default(),
@@ -700,7 +713,9 @@ impl App {
             self.remember(i);
             self.save();
         }
-        if !todo.is_empty() {
+        if !todo.is_empty() && layer {
+            self.run_shift_layer(i, &todo);
+        } else if !todo.is_empty() {
             self.run_actions(i, &todo);
         } else if !t.held.is_empty() {
             self.refresh();
@@ -842,12 +857,7 @@ impl App {
             Action::Switch(id) => self.switch(from, id),
             Action::HideSelf => self.set_visible(from, false),
             Action::TogglePanels => self.toggle_group(),
-            Action::NextLanguage => unsafe {
-                let fg = GetForegroundWindow();
-                if !fg.is_invalid() {
-                    let _ = PostMessageW(Some(fg), WM_INPUTLANGCHANGEREQUEST, WPARAM(INPUTLANGCHANGE_FORWARD), LPARAM(HKL_NEXT));
-                }
-            },
+            Action::Language(lang) => self.switch_language(lang),
             Action::Menu => self.post_menu(Some(from), None),
             Action::Press(vks) => vks.iter().for_each(|&vk| input::press(vk)),
             Action::Release(vks) => vks.iter().for_each(|&vk| input::release(vk)),
@@ -856,6 +866,54 @@ impl App {
             Action::Quit => unsafe {
                 let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+        }
+    }
+
+    /// Включён ли Shift: с панели (на одно нажатие, фиксация, toggle) или на настоящей клавиатуре.
+    fn shift_on(&self) -> bool {
+        self.mods.iter().any(|(vk, _)| keys::is_shift(*vk)) || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0
+    }
+
+    /// Действие из слоя Shift: оно уже «со Shift» по смыслу, поэтому наш Shift на это время
+    /// отпускается. Shift на одно нажатие этим нажатием израсходован, зафиксированный — возвращается.
+    fn run_shift_layer(&mut self, from: usize, actions: &[Action]) {
+        let ours: Vec<(u16, ModState)> = self.mods.iter().copied().filter(|(vk, _)| keys::is_shift(*vk)).collect();
+        for &(vk, _) in &ours {
+            input::release(vk);
+        }
+        self.mods.retain(|(vk, s)| !(keys::is_shift(*vk) && *s == ModState::Latched));
+        self.run_actions(from, actions);
+        for &(vk, s) in &ours {
+            if s != ModState::Latched {
+                input::press(vk);
+            }
+        }
+        self.refresh();
+    }
+
+    /// Просит активное окно сменить язык ввода: следующий, предыдущий или конкретный.
+    fn switch_language(&self, lang: &Lang) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return;
+        }
+        let (wp, lp) = match lang {
+            Lang::Next => (INPUTLANGCHANGE_FORWARD, HKL_NEXT),
+            Lang::Prev => (INPUTLANGCHANGE_BACKWARD, HKL_PREV),
+            Lang::Code(code) => {
+                let mut list = [HKL::default(); 32];
+                let n = unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize;
+                match list[..n].iter().find(|&&h| keys::lang_name(h) == *code) {
+                    Some(h) => (0, h.0 as isize),
+                    None => {
+                        self.tray.notify("Нет такого языка", &format!("Язык «{code}» не добавлен в Windows"), true);
+                        return;
+                    }
+                }
+            }
+        };
+        unsafe {
+            let _ = PostMessageW(Some(fg), WM_INPUTLANGCHANGEREQUEST, WPARAM(wp), LPARAM(lp));
         }
     }
 
@@ -1016,6 +1074,8 @@ impl App {
                 None => new.push((id, def)),
             }
         }
+        // Картинки-значки могли смениться под теми же именами файлов.
+        self.panels.iter().for_each(Panel::clear_images);
         if pen_changed && !self.settings.pen_windows_gestures {
             self.panels.iter().for_each(|p| quiet_pen(p.hwnd));
         }

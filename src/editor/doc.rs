@@ -106,6 +106,8 @@ impl Slot {
 pub struct Act {
     pub steps: Vec<String>,
     pub label: Option<String>,
+    /// Значок в углу вместо подписи (для свайпов).
+    pub icon: Option<String>,
 }
 
 impl Act {
@@ -125,7 +127,13 @@ pub struct EdKey {
     pub round: bool,
     pub font: Option<f32>,
     pub icon: Option<String>,
+    pub icon_size: Option<f32>,
+    pub icon_offset: Option<[f32; 2]>,
     pub slide_step: Option<f32>,
+    /// Слой Shift: подпись, значок, нажатие и свайпы (остальные места не используются).
+    pub shift_label: Option<String>,
+    pub shift_icon: Option<String>,
+    pub shift_slots: [Act; SLOTS],
 }
 
 impl Default for EdKey {
@@ -140,7 +148,12 @@ impl Default for EdKey {
             round: false,
             font: None,
             icon: None,
+            icon_size: None,
+            icon_offset: None,
             slide_step: None,
+            shift_label: None,
+            shift_icon: None,
+            shift_slots: Default::default(),
         }
     }
 }
@@ -152,6 +165,15 @@ impl EdKey {
 
     pub fn slot_mut(&mut self, s: Slot) -> &mut Act {
         &mut self.slots[s as usize]
+    }
+
+    /// Место действия в обычном слое или в слое Shift.
+    pub fn layer_slot(&self, shift: bool, s: Slot) -> &Act {
+        if shift { &self.shift_slots[s as usize] } else { &self.slots[s as usize] }
+    }
+
+    pub fn layer_slot_mut(&mut self, shift: bool, s: Slot) -> &mut Act {
+        if shift { &mut self.shift_slots[s as usize] } else { &mut self.slots[s as usize] }
     }
 
     pub fn has_slider(&self) -> bool {
@@ -233,8 +255,9 @@ fn act_of_value(v: &Value) -> Act {
         Value::InlineTable(t) => Act {
             steps: t.get("do").map(steps_of).unwrap_or_default(),
             label: t.get("label").and_then(Value::as_str).map(str::to_string),
+            icon: t.get("icon").and_then(Value::as_str).map(str::to_string),
         },
-        other => Act { steps: steps_of(other), label: None },
+        other => Act { steps: steps_of(other), ..Act::default() },
     }
 }
 
@@ -244,6 +267,7 @@ fn act_of_item(item: Option<&Item>) -> Act {
         Some(Item::Table(t)) => Act {
             steps: t.get("do").and_then(Item::as_value).map(steps_of).unwrap_or_default(),
             label: s(t.get("label")),
+            icon: s(t.get("icon")),
         },
         _ => Act::default(),
     }
@@ -259,8 +283,24 @@ fn key_of_table(t: &Table) -> EdKey {
         round: s(t.get("shape")).as_deref() == Some("round"),
         font: t.get("font").map(|i| f(Some(i), 0.4)),
         icon: s(t.get("icon")),
+        icon_size: t.get("icon_size").map(|i| f(Some(i), 0.5)),
+        icon_offset: t.get("icon_offset").map(|i| pair(Some(i), [0.0, 0.0])),
         ..EdKey::default()
     };
+    if let Some(sh) = t.get("shift") {
+        let get = |key: &str| -> Option<Item> {
+            match sh {
+                Item::Value(Value::InlineTable(it)) => it.get(key).cloned().map(Item::Value),
+                Item::Table(tb) => tb.get(key).cloned(),
+                _ => None,
+            }
+        };
+        k.shift_label = s(get("label").as_ref());
+        k.shift_icon = s(get("icon").as_ref());
+        for slot in Slot::ALL.into_iter().filter(|s| *s == Slot::Tap || s.is_swipe()) {
+            k.shift_slots[slot as usize] = act_of_item(get(slot.key()).as_ref());
+        }
+    }
     for slot in Slot::ALL.into_iter().filter(|s| !s.is_slider()) {
         *k.slot_mut(slot) = act_of_item(t.get(slot.key()));
     }
@@ -333,6 +373,52 @@ impl PanelDoc {
     pub fn remove_key(&mut self, i: usize) {
         self.keys_mut().remove(i);
         self.panel.keys.remove(i);
+    }
+
+    /// Кнопки как текст TOML (блоки `[[key]]`) — для буфера обмена.
+    pub fn copy_keys(&mut self, idx: &[usize]) -> String {
+        self.render();
+        let mut out = DocumentMut::new();
+        let mut arr = ArrayOfTables::new();
+        let tables = self.keys_mut();
+        for &i in idx {
+            if let Some(t) = tables.get(i) {
+                arr.push(t.clone());
+            }
+        }
+        out["key"] = Item::ArrayOfTables(arr);
+        format!("# Best keyboard: кнопки\n{out}")
+    }
+
+    /// Вставляет кнопки из текста TOML. Если они легли бы точно на те же места, что
+    /// уже занятые кнопки (вставка в ту же панель), сдвигаются на полклетки. Возвращает номера новых.
+    pub fn paste_keys(&mut self, text: &str) -> Result<Vec<usize>, String> {
+        let src: DocumentMut = text.parse().map_err(|_| "в буфере обмена не кнопки".to_string())?;
+        let Some(arr) = src.get("key").and_then(Item::as_array_of_tables) else {
+            return Err("в буфере обмена не кнопки".into());
+        };
+        let mut keys: Vec<(Table, EdKey)> = arr.iter().map(|t| (t.clone(), key_of_table(t))).collect();
+        if keys.is_empty() {
+            return Err("в буфере обмена нет кнопок".into());
+        }
+        let busy = |keys: &[(Table, EdKey)], panel: &EdPanel| {
+            keys.iter().any(|(_, k)| panel.keys.iter().any(|e| (e.at[0] - k.at[0]).abs() < 0.01 && (e.at[1] - k.at[1]).abs() < 0.01))
+        };
+        for _ in 0..40 {
+            if !busy(&keys, &self.panel) {
+                break;
+            }
+            for (_, k) in &mut keys {
+                k.at = [k.at[0] + 0.5, k.at[1] + 0.5];
+            }
+        }
+        let mut added = Vec::new();
+        for (table, key) in keys {
+            self.keys_mut().push(table);
+            self.panel.keys.push(key);
+            added.push(self.panel.keys.len() - 1);
+        }
+        Ok(added)
     }
 
     // --- Запись -----------------------------------------------------------------------------
@@ -412,15 +498,20 @@ fn act_value(a: &Act) -> Option<Value> {
         return None;
     }
     let steps_value = if steps.len() == 1 { Value::from(steps[0]) } else { Value::Array(steps.into_iter().collect()) };
-    match a.label.as_deref().filter(|l| !l.is_empty()) {
-        Some(label) => {
-            let mut t = InlineTable::new();
-            t.insert("do", steps_value);
-            t.insert("label", Value::from(label));
-            Some(Value::InlineTable(t))
-        }
-        None => Some(steps_value),
+    let label = a.label.as_deref().filter(|l| !l.is_empty());
+    let icon = a.icon.as_deref().filter(|l| !l.is_empty());
+    if label.is_none() && icon.is_none() {
+        return Some(steps_value);
     }
+    let mut t = InlineTable::new();
+    t.insert("do", steps_value);
+    if let Some(label) = label {
+        t.insert("label", Value::from(label));
+    }
+    if let Some(icon) = icon {
+        t.insert("icon", Value::from(icon));
+    }
+    Some(Value::InlineTable(t))
 }
 
 fn write_key(t: &mut Table, k: &EdKey) {
@@ -432,6 +523,35 @@ fn write_key(t: &mut Table, k: &EdKey) {
     }
     set_str(t, "label", k.label.as_deref(), None);
     set_str(t, "icon", k.icon.as_deref(), None);
+    match k.icon_size {
+        Some(v) => t["icon_size"] = Item::Value(num_value(v)),
+        None => {
+            t.remove("icon_size");
+        }
+    }
+    match k.icon_offset.filter(|o| *o != [0.0, 0.0]) {
+        Some(o) => t["icon_offset"] = Item::Value(pair_value(o)),
+        None => {
+            t.remove("icon_offset");
+        }
+    }
+    let mut shift = InlineTable::new();
+    if let Some(l) = k.shift_label.as_deref().filter(|l| !l.is_empty()) {
+        shift.insert("label", Value::from(l));
+    }
+    if let Some(i) = k.shift_icon.as_deref().filter(|l| !l.is_empty()) {
+        shift.insert("icon", Value::from(i));
+    }
+    for slot in Slot::ALL.into_iter().filter(|s| *s == Slot::Tap || s.is_swipe()) {
+        if let Some(v) = act_value(&k.shift_slots[slot as usize]) {
+            shift.insert(slot.key(), v);
+        }
+    }
+    if shift.is_empty() {
+        t.remove("shift");
+    } else {
+        t["shift"] = Item::Value(Value::InlineTable(shift));
+    }
     for slot in Slot::ALL.into_iter().filter(|s| !s.is_slider()) {
         match act_value(k.slot(slot)) {
             Some(v) => t[slot.key()] = Item::Value(v),
@@ -517,5 +637,36 @@ tap = ["text:вс", "space"]
         assert!(text.contains("tap = \"enter\""), "{text}");
         let again = PanelDoc::parse("t", PathBuf::new(), &text).unwrap();
         assert_eq!(again.panel.keys, d.panel.keys);
+    }
+
+    #[test]
+    fn shift_layer_icons_and_copy_paste() {
+        let mut d = PanelDoc::parse("t", PathBuf::new(), SRC).unwrap();
+        let k = &mut d.panel.keys[0];
+        k.shift_label = Some("ВСЁ".into());
+        k.shift_slots[Slot::Tap as usize].steps = vec!["ctrl+shift+c".into()];
+        k.slot_mut(Slot::S).steps = vec!["ctrl+c".into()];
+        k.slot_mut(Slot::S).icon = Some("E8C8".into());
+        k.icon = Some("icons/кот.png".into());
+        k.icon_size = Some(0.7);
+        k.icon_offset = Some([0.1, -0.2]);
+        let text = d.render();
+        let def = crate::config::parse_panel("t", &text.replace("custom = \"незнакомое поле\"\n", "").replace("extra = 1\n", ""))
+            .unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let key = &def.keys[0];
+        assert_eq!(key.shift.as_ref().unwrap().label.as_deref(), Some("ВСЁ"));
+        assert_eq!(key.icon, Some(crate::config::Icon::Image("icons/кот.png".into())));
+        assert_eq!(key.icon_offset, [0.1, -0.2]);
+        assert!(key.swipe(crate::gesture::Dir::S).unwrap().icon.is_some());
+        let again = PanelDoc::parse("t", PathBuf::new(), &text).unwrap();
+        assert_eq!(again.panel.keys[0], d.panel.keys[0]);
+
+        // Копия первой кнопки в ту же панель ложится со сдвигом и с теми же действиями.
+        let clip = d.copy_keys(&[0]);
+        let added = d.paste_keys(&clip).unwrap();
+        assert_eq!(added, vec![2]);
+        assert_eq!(d.panel.keys[2].at, [0.5, 0.5]);
+        assert_eq!(d.panel.keys[2].shift_label.as_deref(), Some("ВСЁ"));
+        assert!(d.paste_keys("просто текст").is_err());
     }
 }

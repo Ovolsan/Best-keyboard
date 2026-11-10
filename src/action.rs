@@ -2,7 +2,7 @@
 //!
 //! Примеры строк: `ctrl+c`, `text:вс `, `mod:shift`, `toggle:ctrl`, `hold:space`,
 //! `press:shift`, `release:shift`, `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`,
-//! `set:Работа`, `panels`, `lang`, `menu`, `move`, `edit`.
+//! `set:Работа`, `panels`, `lang`, `lang:prev`, `lang:ru`, `menu`, `move`, `edit`.
 
 use crate::keys;
 
@@ -36,12 +36,20 @@ pub enum Action {
     Edit,
     /// Показать или спрятать все незакреплённые панели.
     TogglePanels,
-    /// Следующий язык ввода в активном окне.
-    NextLanguage,
+    /// Язык ввода в активном окне: следующий, предыдущий или конкретный.
+    Language(Lang),
     Menu,
     /// Перетаскивать панель (для долгого нажатия).
     Move,
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lang {
+    Next,
+    Prev,
+    /// Двухбуквенный код языка: "RU", "EN", "UK".
+    Code(String),
 }
 
 pub fn parse(s: &str) -> Result<Action, String> {
@@ -74,7 +82,12 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("vk", Some(_)) => Action::Keys(combo(t)?),
         ("hide", None) => Action::HideSelf,
         ("panels", None) => Action::TogglePanels,
-        ("lang", None) => Action::NextLanguage,
+        ("lang", None) => Action::Language(Lang::Next),
+        ("lang", a) => Action::Language(match need(a)?.to_lowercase().as_str() {
+            "next" | "+" => Lang::Next,
+            "prev" | "previous" | "-" => Lang::Prev,
+            code => Lang::Code(code.to_uppercase()),
+        }),
         ("menu", None) => Action::Menu,
         ("move", None) => Action::Move,
         ("quit", None) => Action::Quit,
@@ -133,6 +146,9 @@ mod tests {
         assert_eq!(parse("hide"), Ok(Action::HideSelf));
         assert_eq!(parse("hide:base"), Ok(Action::PanelHide("base".into())));
         assert_eq!(parse("panels"), Ok(Action::TogglePanels));
+        assert_eq!(parse("lang"), Ok(Action::Language(Lang::Next)));
+        assert_eq!(parse("lang:prev"), Ok(Action::Language(Lang::Prev)));
+        assert_eq!(parse("lang:ru"), Ok(Action::Language(Lang::Code("RU".into()))));
         assert!(parse("panel:").is_err());
         assert!(parse("blah:1").is_err());
     }

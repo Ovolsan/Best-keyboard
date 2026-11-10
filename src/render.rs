@@ -6,6 +6,9 @@
 use crate::config::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -67,6 +70,9 @@ pub struct Gfx {
     /// Шрифт значков: Segoe Fluent Icons (Windows 11) или Segoe MDL2 Assets (Windows 10).
     icon_font: HSTRING,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    /// Папка настроек: от неё считаются пути картинок-значков.
+    base: RefCell<PathBuf>,
+    wic: RefCell<Option<IWICImagingFactory>>,
 }
 
 impl Gfx {
@@ -80,8 +86,23 @@ impl Gfx {
                 font: RefCell::new(HSTRING::from(font)),
                 icon_font,
                 formats: RefCell::default(),
+                base: RefCell::default(),
+                wic: RefCell::default(),
             })
         }
+    }
+
+    pub fn set_base(&self, dir: &Path) {
+        *self.base.borrow_mut() = dir.to_path_buf();
+    }
+
+    /// Декодер картинок Windows (создаётся при первой картинке).
+    fn wic(&self) -> Option<IWICImagingFactory> {
+        let mut w = self.wic.borrow_mut();
+        if w.is_none() {
+            *w = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        w.clone()
     }
 
     pub fn set_font(&self, font: &str) {
@@ -166,7 +187,11 @@ pub struct Surface {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     size: (i32, i32),
+    /// Пиксели растра (BGRA, сверху вниз) — для проверки в тестах.
+    bits: *mut u8,
     rt: ID2D1DCRenderTarget,
+    /// Загруженные картинки-значки (`None` — файл не открылся, повторно не пробуем).
+    images: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
 }
 
 impl Surface {
@@ -183,7 +208,7 @@ impl Surface {
             let rt = gfx.factory.CreateDCRenderTarget(&props)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dc = CreateCompatibleDC(None);
-            Ok(Surface { dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), size: (0, 0), rt })
+            Ok(Surface { dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), size: (0, 0), bits: std::ptr::null_mut(), rt, images: RefCell::default() })
         }
     }
 
@@ -213,9 +238,14 @@ impl Surface {
                 let _ = DeleteObject(self.bitmap.into());
             }
             self.bitmap = bmp;
+            self.bits = bits.cast();
         }
         self.size = (w, h);
         Ok(())
+    }
+
+    pub fn clear_images(&self) {
+        self.images.borrow_mut().clear();
     }
 
     /// Рисует кадр размером `w`×`h` пикселей.
@@ -227,7 +257,7 @@ impl Surface {
             self.rt.BeginDraw();
             self.rt.Clear(Some(&color(Color::rgba(0))));
             let brush = self.rt.CreateSolidColorBrush(&color(Color::rgba(0xFFFFFFFF)), None)?;
-            f(&Painter { rt: &self.rt, gfx, brush });
+            f(&Painter { rt: &self.rt, gfx, brush, images: &self.images });
             self.rt.EndDraw(None, None)
         }
     }
@@ -293,6 +323,7 @@ pub struct Painter<'a> {
     rt: &'a ID2D1DCRenderTarget,
     gfx: &'a Gfx,
     brush: ID2D1SolidColorBrush,
+    images: &'a RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
 }
 
 impl Painter<'_> {
@@ -310,6 +341,33 @@ impl Painter<'_> {
         self.set(c);
         let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
         unsafe { self.rt.DrawRoundedRectangle(&rr, &self.brush, width, None::<&ID2D1StrokeStyle>) };
+    }
+
+    /// Картинка из файла (путь от папки настроек), вписанная в прямоугольник с сохранением пропорций.
+    pub fn image(&self, path: &str, r: Rect) {
+        let bmp = {
+            let mut cache = self.images.borrow_mut();
+            cache.entry(path.to_string()).or_insert_with(|| self.load_image(path)).clone()
+        };
+        let Some(bmp) = bmp else { return };
+        unsafe {
+            let s = bmp.GetSize();
+            if s.width <= 0.0 || s.height <= 0.0 {
+                return;
+            }
+            let k = (r.w() / s.width).min(r.h() / s.height);
+            let (w, h) = (s.width * k, s.height * k);
+            let (l, t) = (r.l + (r.w() - w) / 2.0, r.t + (r.h() - h) / 2.0);
+            let dest = D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h };
+            self.rt.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+    }
+
+    fn load_image(&self, path: &str) -> Option<ID2D1Bitmap> {
+        let full = self.gfx.base.borrow().join(path);
+        let wic = self.gfx.wic()?;
+        let (conv, _bytes) = crate::winutil::wic_decode(&wic, &full, &GUID_WICPixelFormat32bppPBGRA)?;
+        unsafe { self.rt.CreateBitmapFromWicBitmap(&conv, None).ok() }
     }
 
     pub fn ellipse(&self, r: Rect, c: Color) {
@@ -347,5 +405,53 @@ impl Painter<'_> {
                 DWRITE_MEASURING_MODE_NATURAL,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    /// Пиксель BGRA растра поверхности.
+    fn pixel(s: &Surface, x: i32, y: i32) -> [u8; 4] {
+        let i = ((y * s.size.0 + x) * 4) as usize;
+        unsafe { [*s.bits.add(i), *s.bits.add(i + 1), *s.bits.add(i + 2), *s.bits.add(i + 3)] }
+    }
+
+    #[test]
+    fn image_icon_is_drawn() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // Картинка 2×2, вся красная (BMP пишем руками: 24 бита, строки снизу вверх).
+        let dir = std::env::temp_dir().join(format!("bk-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bmp = vec![b'B', b'M'];
+        let pixels: Vec<u8> = [0u8, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0].to_vec();
+        let size = 54 + pixels.len() as u32;
+        bmp.extend(size.to_le_bytes());
+        bmp.extend([0u8; 4]);
+        bmp.extend(54u32.to_le_bytes());
+        bmp.extend(40u32.to_le_bytes());
+        bmp.extend(2i32.to_le_bytes());
+        bmp.extend(2i32.to_le_bytes());
+        bmp.extend(1u16.to_le_bytes());
+        bmp.extend(24u16.to_le_bytes());
+        bmp.extend([0u8; 24]);
+        bmp.extend(&pixels);
+        std::fs::write(dir.join("red.bmp"), &bmp).unwrap();
+
+        let gfx = Gfx::new("Segoe UI").unwrap();
+        gfx.set_base(&dir);
+        let mut s = Surface::new(&gfx).unwrap();
+        s.paint(&gfx, 20, 20, |p| p.image("red.bmp", Rect { l: 0.0, t: 0.0, r: 20.0, b: 20.0 })).unwrap();
+        let [b, g, r, a] = pixel(&s, 10, 10);
+        assert!(r > 200 && g < 40 && b < 40 && a > 200, "пиксель {:?}", [b, g, r, a]);
+        // Нет файла — ничего не рисуется и не падает.
+        s.paint(&gfx, 20, 20, |p| p.image("нет.png", Rect { l: 0.0, t: 0.0, r: 20.0, b: 20.0 })).unwrap();
+        assert_eq!(pixel(&s, 10, 10)[3], 0);
+        assert_eq!(crate::winutil::load_rgba(&dir.join("red.bmp")).map(|(w, h, _)| (w, h)), Some((2, 2)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -286,7 +286,7 @@ impl Labels {
 }
 
 /// «RU», «EN», «UK» — по языку раскладки.
-fn lang_name(hkl: HKL) -> String {
+pub fn lang_name(hkl: HKL) -> String {
     let lcid = (hkl.0 as usize & 0xFFFF) as u32;
     let mut buf = [0u16; 85];
     let n = unsafe { LCIDToLocaleName(lcid, Some(&mut buf), 0) };

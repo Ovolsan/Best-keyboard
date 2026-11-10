@@ -447,7 +447,7 @@ mod tests {
         assert!(def.keys[2].repeat);
         assert_eq!(def.keys[3].w, 2.0);
         assert_eq!(def.keys[1].tap.len(), 2);
-        assert_eq!(def.keys[0].icon, Some('\u{E8C8}'));
+        assert_eq!(def.keys[0].icon, Some(config::Icon::Glyph('\u{E8C8}')));
         assert_eq!(imp.id, "база");
     }
 

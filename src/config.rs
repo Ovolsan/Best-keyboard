@@ -246,14 +246,36 @@ pub struct KeyDef {
     pub round: bool,
     /// Размер шрифта в долях ячейки.
     pub font: Option<f32>,
-    /// Значок из шрифта Segoe Fluent Icons / Segoe MDL2 Assets.
-    pub icon: Option<char>,
+    pub icon: Option<Icon>,
+    /// Размер значка в долях меньшей стороны кнопки (иначе — сам по себе).
+    pub icon_size: Option<f32>,
+    /// Сдвиг значка от центра в долях кнопки: [вправо, вниз].
+    pub icon_offset: [f32; 2],
+    /// Что кнопка показывает и делает, пока включён Shift.
+    pub shift: Option<Box<ShiftLayer>>,
+}
+
+/// Значок: символ шрифта значков Windows или своя картинка (путь от папки настроек).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Icon {
+    Glyph(char),
+    Image(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swipe {
     pub actions: Vec<Action>,
     pub label: Option<String>,
+    pub icon: Option<Icon>,
+}
+
+/// Слой Shift: заданное здесь заменяет обычное, пока включён Shift; остальное — как без Shift.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShiftLayer {
+    pub label: Option<String>,
+    pub icon: Option<Icon>,
+    pub tap: Vec<Action>,
+    pub swipes: [Option<Swipe>; 8],
 }
 
 impl KeyDef {
@@ -261,8 +283,28 @@ impl KeyDef {
         self.swipes[d as usize].as_ref()
     }
 
+    /// Свайп с учётом Shift: из слоя Shift, если он там задан. Второе значение — взят ли он из слоя.
+    pub fn swipe_for(&self, d: Dir, shift: bool) -> Option<(&Swipe, bool)> {
+        if shift && let Some(s) = self.shift.as_ref().and_then(|l| l.swipes[d as usize].as_ref()) {
+            return Some((s, true));
+        }
+        self.swipe(d).map(|s| (s, false))
+    }
+
+    /// Нажатие с учётом Shift. Второе значение — взято ли оно из слоя Shift.
+    pub fn tap_for(&self, shift: bool) -> (&[Action], bool) {
+        match self.shift.as_ref() {
+            Some(l) if shift && !l.tap.is_empty() => (&l.tap, true),
+            _ => (&self.tap, false),
+        }
+    }
+
     pub fn has_swipes(&self) -> bool {
         self.swipes.iter().any(Option::is_some)
+    }
+
+    pub fn has_swipes_for(&self, shift: bool) -> bool {
+        self.has_swipes() || (shift && self.shift.as_ref().is_some_and(|l| l.swipes.iter().any(Option::is_some)))
     }
 
     /// Что сделать на круговой жест; `None` — у клавиши нет кругового жеста.
@@ -346,17 +388,52 @@ struct KeyFile {
     shape: Shape,
     font: Option<f32>,
     icon: Option<String>,
+    icon_size: Option<f32>,
+    icon_offset: Option<[f32; 2]>,
+    shift: Option<ShiftFile>,
 }
 
-/// `"E8C8"` (код значка) или сам символ.
-pub fn parse_icon(s: &str) -> Option<char> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShiftFile {
+    label: Option<String>,
+    icon: Option<String>,
+    tap: Option<ActionFile>,
+    n: Option<ActionFile>,
+    ne: Option<ActionFile>,
+    e: Option<ActionFile>,
+    se: Option<ActionFile>,
+    s: Option<ActionFile>,
+    sw: Option<ActionFile>,
+    w: Option<ActionFile>,
+    nw: Option<ActionFile>,
+}
+
+const IMAGE_EXTS: [&str; 8] = [".png", ".jpg", ".jpeg", ".bmp", ".ico", ".gif", ".tif", ".tiff"];
+
+/// `"E8C8"` (код значка), сам символ, или картинка: `"icons/кот.png"` / `"file:…"` (путь от папки настроек).
+pub fn parse_icon(s: &str) -> Option<Icon> {
     let s = s.trim();
+    if let Some(p) = s.strip_prefix("file:") {
+        return Some(Icon::Image(p.trim().to_string()));
+    }
+    let lower = s.to_lowercase();
+    if IMAGE_EXTS.iter().any(|e| lower.ends_with(e)) {
+        return Some(Icon::Image(s.to_string()));
+    }
     let mut chars = s.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
-        return Some(c);
+        return Some(Icon::Glyph(c));
     }
     let hex = s.trim_start_matches("U+").trim_start_matches("u+").trim_start_matches("0x");
-    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(Icon::Glyph)
+}
+
+fn icon_of(s: Option<&String>) -> Result<Option<Icon>, String> {
+    match s {
+        Some(s) => parse_icon(s).map(Some).ok_or_else(|| format!("значок «{s}»: нужен код (E8C8) или файл картинки")),
+        None => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -394,6 +471,7 @@ enum ActionFile {
         #[serde(rename = "do")]
         act: Steps,
         label: Option<String>,
+        icon: Option<String>,
     },
 }
 
@@ -424,12 +502,26 @@ fn d_size() -> [f32; 2] {
 }
 
 impl ActionFile {
-    fn into_parts(self) -> (Steps, Option<String>) {
+    fn into_parts(self) -> (Steps, Option<String>, Option<String>) {
         match self {
-            ActionFile::Steps(s) => (s, None),
-            ActionFile::Labeled { act, label } => (act, label),
+            ActionFile::Steps(s) => (s, None, None),
+            ActionFile::Labeled { act, label, icon } => (act, label, icon),
         }
     }
+}
+
+/// Восемь свайпов из полей n…nw.
+fn parse_swipes(src: [Option<ActionFile>; 8], at: &dyn Fn(&str, String) -> String) -> Result<[Option<Swipe>; 8], String> {
+    let mut swipes: [Option<Swipe>; 8] = Default::default();
+    for (d, src) in Dir::ALL.into_iter().zip(src) {
+        if let Some(a) = src {
+            let (steps, label, icon) = a.into_parts();
+            let actions = parse_steps(steps).map_err(|e| at(d.key(), e))?;
+            let icon = icon_of(icon.as_ref()).map_err(|e| at(d.key(), e))?;
+            swipes[d as usize] = Some(Swipe { actions, label, icon });
+        }
+    }
+    Ok(swipes)
 }
 
 fn parse_steps(steps: Steps) -> Result<Vec<Action>, String> {
@@ -452,14 +544,23 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             Some(a) => parse_steps(a.into_parts().0).map_err(|e| at("long", e))?,
             None => Vec::new(),
         };
-        let mut swipes: [Option<Swipe>; 8] = Default::default();
-        for (d, src) in Dir::ALL.into_iter().zip([k.n, k.ne, k.e, k.se, k.s, k.sw, k.w, k.nw]) {
-            if let Some(a) = src {
-                let (steps, label) = a.into_parts();
-                let actions = parse_steps(steps).map_err(|e| at(d.key(), e))?;
-                swipes[d as usize] = Some(Swipe { actions, label });
+        let swipes = parse_swipes([k.n, k.ne, k.e, k.se, k.s, k.sw, k.w, k.nw], &at)?;
+        let shift = match k.shift {
+            Some(s) => {
+                let at_shift = |what: &str, e: String| at(&format!("shift.{what}"), e);
+                let tap = match s.tap {
+                    Some(a) => parse_steps(a.into_parts().0).map_err(|e| at_shift("tap", e))?,
+                    None => Vec::new(),
+                };
+                Some(Box::new(ShiftLayer {
+                    label: s.label,
+                    icon: icon_of(s.icon.as_ref()).map_err(|e| at_shift("icon", e))?,
+                    tap,
+                    swipes: parse_swipes([s.n, s.ne, s.e, s.se, s.s, s.sw, s.w, s.nw], &at_shift)?,
+                }))
             }
-        }
+            None => None,
+        };
         let opt = |what: &str, a: Option<ActionFile>| -> Result<Option<Vec<Action>>, String> {
             a.map(|a| parse_steps(a.into_parts().0).map_err(|e| at(what, e))).transpose()
         };
@@ -484,10 +585,7 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         if k.size[0] <= 0.0 || k.size[1] <= 0.0 {
             return Err(at("size", "размер должен быть больше нуля".into()));
         }
-        let icon = match &k.icon {
-            Some(s) => Some(parse_icon(s).ok_or_else(|| at("icon", format!("«{s}»: нужен код значка, например E8C8")))?),
-            None => None,
-        };
+        let icon = icon_of(k.icon.as_ref()).map_err(|e| at("icon", e))?;
         keys.push(KeyDef {
             x: k.at[0],
             y: k.at[1],
@@ -505,6 +603,9 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             round: k.shape == Shape::Round,
             font: k.font,
             icon,
+            icon_size: k.icon_size.map(|v| v.clamp(0.05, 2.0)),
+            icon_offset: k.icon_offset.unwrap_or_default(),
+            shift,
         });
     }
     Ok(PanelDef {
@@ -713,6 +814,32 @@ mod tests {
         assert!(k.swipe(Dir::E).is_none());
         // У сочетания клавиш кругового жеста по умолчанию нет.
         assert!(k.circle(true).is_none() && k.circle(false).is_none());
+    }
+
+    #[test]
+    fn shift_layer_and_icons() {
+        let text = r#"
+            [[key]]
+            at = [0, 0]
+            tap = "a"
+            n = "ctrl+a"
+            shift = { label = "Ж", tap = "text:ж", s = { do = "text:!", icon = "E8C8" } }
+            icon = "icons/кот.png"
+            icon_size = 0.5
+        "#;
+        let def = convert_panel("t", toml::from_str(text).unwrap()).unwrap();
+        let k = &def.keys[0];
+        assert!(!k.tap_for(false).1);
+        assert_eq!(k.tap_for(true), (&[Action::Text("ж".into())][..], true));
+        // Свайп вниз есть только в слое Shift, вверх — только в обычном.
+        assert!(k.swipe_for(Dir::S, false).is_none());
+        assert_eq!(k.swipe_for(Dir::S, true).map(|(s, l)| (s.icon.clone(), l)), Some((Some(Icon::Glyph('\u{E8C8}')), true)));
+        assert_eq!(k.swipe_for(Dir::N, true).map(|(_, l)| l), Some(false));
+        assert_eq!(k.icon, Some(Icon::Image("icons/кот.png".into())));
+        assert_eq!(parse_icon("file:a b.png"), Some(Icon::Image("a b.png".into())));
+        assert_eq!(parse_icon("E765"), Some(Icon::Glyph('\u{E765}')));
+        let bad = "[[key]]\nat = [0, 0]\nicon = \"не значок\"\n";
+        assert!(convert_panel("t", toml::from_str(bad).unwrap()).is_err());
     }
 
     #[test]
