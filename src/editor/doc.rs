@@ -217,7 +217,7 @@ impl EdKey {
         self.layers.iter().find(|(s, _)| s == sel).map(|(_, l)| l)
     }
 
-    /// Слой для правки; нет — создаётся (пустые потом убирает prune_layers). Не для обычного слоя.
+    /// Слой для правки; нет — создаётся (пустые потом убирает `prune_layers`). Не для обычного слоя.
     fn layer_mut(&mut self, sel: &LayerSel) -> &mut EdLayer {
         let i = match self.layers.iter().position(|(s, _)| s == sel) {
             Some(i) => i,
@@ -264,7 +264,7 @@ impl EdKey {
         if sel.is_base() { &mut self.icon } else { &mut self.layer_mut(sel).icon }
     }
 
-    /// Что сработает на месте s в слое sel, если там пусто, и из какого слоя оно возьмётся.
+    /// Что сработает на месте `s` в слое `sel`, если там пусто, и из какого слоя оно возьмётся.
     pub fn inherited(&self, sel: &LayerSel, s: Slot) -> Option<(&Act, LayerSel)> {
         sel.fallbacks().into_iter().find_map(|f| {
             let a = self.layer_slot(&f, s);
@@ -272,7 +272,7 @@ impl EdKey {
         })
     }
 
-    /// Что действует на месте s в слое sel: своё или унаследованное.
+    /// Что действует на месте `s` в слое `sel`: своё или унаследованное.
     pub fn effective(&self, sel: &LayerSel, s: Slot) -> Option<(&Act, LayerSel)> {
         let own = self.layer_slot(sel, s);
         if !own.is_empty() { Some((own, sel.clone())) } else { self.inherited(sel, s) }

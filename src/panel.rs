@@ -280,7 +280,7 @@ fn draw_icon(p: &Painter, icon: &Icon, r: Rect, size: f32, h: Align, v: Align, c
                 Align::Center => (r.t + r.b - size) / 2.0,
                 Align::End => r.b - size,
             };
-            p.image(path, Rect { l: x, t: y, r: x + size, b: y + size });
+            p.image(path, Rect { l: x, t: y, r: x + size, b: y + size }, color);
         }
     }
 }

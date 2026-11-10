@@ -498,7 +498,7 @@ struct LayerFile {
     nw: Option<ActionFile>,
 }
 
-const IMAGE_EXTS: [&str; 8] = [".png", ".jpg", ".jpeg", ".bmp", ".ico", ".gif", ".tif", ".tiff"];
+const IMAGE_EXTS: [&str; 9] = [".png", ".jpg", ".jpeg", ".bmp", ".ico", ".gif", ".tif", ".tiff", ".svg"];
 
 /// `"E8C8"` (код значка), сам символ, или картинка: `"icons/кот.png"` / `"file:…"` (путь от папки настроек).
 pub fn parse_icon(s: &str) -> Option<Icon> {

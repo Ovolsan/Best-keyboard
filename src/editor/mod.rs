@@ -191,7 +191,8 @@ struct Editor {
     /// Раскладки Windows: язык и HKL.
     layouts: Vec<(String, isize)>,
     /// Загруженные картинки-значки для холста.
-    textures: HashMap<String, Option<egui::TextureHandle>>,
+    /// Картинки-значки: текстура и перекрашивается ли она в цвет подписи (одноцветный SVG).
+    textures: HashMap<String, Option<(egui::TextureHandle, bool)>>,
     icon_filter: String,
     glyphs: Vec<char>,
     apps: Vec<String>,
@@ -1470,8 +1471,8 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.label("Поиск:");
                 ui.add(egui::TextEdit::singleline(&mut self.icon_filter).hint_text("копировать, copy, стрелка, E8C8").desired_width(260.0));
-                if ui.button("Своя картинка…").on_hover_text("PNG, JPG, ICO, BMP — файл скопируется в папку icons настроек").clicked()
-                    && let Some(path) = open_file_dialog("Своя картинка для значка", "Картинки", "*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif")
+                if ui.button("Своя картинка…").on_hover_text("SVG, PNG, JPG, ICO, BMP — файл скопируется в папку icons настроек. Одноцветный SVG-значок окрашивается цветом подписи").clicked()
+                    && let Some(path) = open_file_dialog("Своя картинка для значка", "Картинки", "*.svg;*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif")
                 {
                     match import_icon_file(&self.dir, &path) {
                         Ok(rel) => chosen = Some(rel),
@@ -2083,7 +2084,7 @@ fn icon_button_text(icon: Option<&str>) -> RichText {
 #[allow(clippy::too_many_arguments)]
 fn draw_icon_egui(
     painter: &egui::Painter,
-    textures: &mut HashMap<String, Option<egui::TextureHandle>>,
+    textures: &mut HashMap<String, Option<(egui::TextureHandle, bool)>>,
     ctx: &egui::Context,
     dir: &Path,
     icon: &str,
@@ -2099,19 +2100,24 @@ fn draw_icon_egui(
             let tex = textures
                 .entry(path.clone())
                 .or_insert_with(|| {
-                    let (w, h, px) = winutil::load_rgba(&dir.join(&path))?;
+                    // Одноцветный SVG — белым, а цвет даёт оттенок при рисовании (как у значков шрифта).
+                    let ((w, h, px), tinted) = if winutil::is_svg(&path) {
+                        winutil::svg_rgba(&dir.join(&path), 160.0, 160.0, Some([255, 255, 255]))?
+                    } else {
+                        (winutil::load_rgba(&dir.join(&path))?, false)
+                    };
                     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
-                    Some(ctx.load_texture(path.clone(), img, egui::TextureOptions::LINEAR))
+                    Some((ctx.load_texture(path.clone(), img, egui::TextureOptions::LINEAR), tinted))
                 })
                 .clone();
-            let Some(tex) = tex else {
+            let Some((tex, tinted)) = tex else {
                 painter.text(center, Align2::CENTER_CENTER, "?", FontId::proportional(size.max(1.0)), color);
                 return;
             };
             let [w, h] = tex.size();
             let k = size / w.max(h).max(1) as f32;
             let rect = Rect::from_center_size(center, Vec2::new(w as f32 * k, h as f32 * k));
-            painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), if tinted { color } else { Color32::WHITE });
         }
         None => {}
     }

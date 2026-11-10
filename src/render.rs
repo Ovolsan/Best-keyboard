@@ -344,10 +344,14 @@ impl Painter<'_> {
     }
 
     /// Картинка из файла (путь от папки настроек), вписанная в прямоугольник с сохранением пропорций.
-    pub fn image(&self, path: &str, r: Rect) {
+    /// SVG рисуется под нужный размер; одноцветный серый SVG-значок — цветом `tint`, как значки шрифта.
+    pub fn image(&self, path: &str, r: Rect, tint: Color) {
+        let svg = crate::winutil::is_svg(path);
+        let rgb = [tint.r, tint.g, tint.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let key = if svg { format!("{path}|{:.0}x{:.0}|{rgb:?}", r.w().ceil(), r.h().ceil()) } else { path.to_string() };
         let bmp = {
             let mut cache = self.images.borrow_mut();
-            cache.entry(path.to_string()).or_insert_with(|| self.load_image(path)).clone()
+            cache.entry(key).or_insert_with(|| if svg { self.load_svg(path, r, rgb) } else { self.load_image(path) }).clone()
         };
         let Some(bmp) = bmp else { return };
         unsafe {
@@ -361,6 +365,25 @@ impl Painter<'_> {
             let dest = D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h };
             self.rt.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
+    }
+
+    fn load_svg(&self, path: &str, r: Rect, tint: [u8; 3]) -> Option<ID2D1Bitmap> {
+        let full = self.gfx.base.borrow().join(path);
+        let ((w, h, mut px), _) = crate::winutil::svg_rgba(&full, r.w().ceil().max(1.0), r.h().ceil().max(1.0), Some(tint))?;
+        // Direct2D ждёт BGRA с премультипликацией.
+        for p in px.as_chunks_mut::<4>().0 {
+            let a = p[3] as u32;
+            let (r, g, b) = (p[0] as u32 * a / 255, p[1] as u32 * a / 255, p[2] as u32 * a / 255);
+            p[0] = b as u8;
+            p[1] = g as u8;
+            p[2] = r as u8;
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * 4, &props).ok() }
     }
 
     fn load_image(&self, path: &str) -> Option<ID2D1Bitmap> {
@@ -445,11 +468,26 @@ mod tests {
         let gfx = Gfx::new("Segoe UI").unwrap();
         gfx.set_base(&dir);
         let mut s = Surface::new(&gfx).unwrap();
-        s.paint(&gfx, 20, 20, |p| p.image("red.bmp", Rect { l: 0.0, t: 0.0, r: 20.0, b: 20.0 })).unwrap();
+        let white = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let green = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+        let full = Rect { l: 0.0, t: 0.0, r: 20.0, b: 20.0 };
+        s.paint(&gfx, 20, 20, |p| p.image("red.bmp", full, white)).unwrap();
         let [b, g, r, a] = pixel(&s, 10, 10);
         assert!(r > 200 && g < 40 && b < 40 && a > 200, "пиксель {:?}", [b, g, r, a]);
+        // SVG: чёрный квадрат-значок рисуется цветом текста, цветной — своими цветами.
+        let square = |fill: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="{fill}"/></svg>"#);
+        std::fs::write(dir.join("black.svg"), square("black")).unwrap();
+        std::fs::write(dir.join("blue.svg"), square("#2050ff")).unwrap();
+        s.paint(&gfx, 20, 20, |p| p.image("black.svg", full, green)).unwrap();
+        let [b, g, r, a] = pixel(&s, 10, 10);
+        assert!(g > 200 && r < 40 && b < 40 && a > 200, "пиксель {:?}", [b, g, r, a]);
+        s.paint(&gfx, 20, 20, |p| p.image("blue.svg", full, green)).unwrap();
+        let [b, g, r, _] = pixel(&s, 10, 10);
+        assert!(b > 200 && g < 120 && r < 60, "пиксель {:?}", [b, g, r]);
+        let ((w, h, _), tinted) = crate::winutil::svg_rgba(&dir.join("black.svg"), 64.0, 32.0, Some([255, 255, 255])).unwrap();
+        assert_eq!((w, h, tinted), (32, 32, true));
         // Нет файла — ничего не рисуется и не падает.
-        s.paint(&gfx, 20, 20, |p| p.image("нет.png", Rect { l: 0.0, t: 0.0, r: 20.0, b: 20.0 })).unwrap();
+        s.paint(&gfx, 20, 20, |p| p.image("нет.png", full, white)).unwrap();
         assert_eq!(pixel(&s, 10, 10)[3], 0);
         assert_eq!(crate::winutil::load_rgba(&dir.join("red.bmp")).map(|(w, h, _)| (w, h)), Some((2, 2)));
         std::fs::remove_dir_all(&dir).unwrap();
