@@ -13,6 +13,7 @@ mod input;
 mod keys;
 mod panel;
 mod render;
+mod sound;
 mod tray;
 mod winutil;
 

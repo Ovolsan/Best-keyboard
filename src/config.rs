@@ -76,6 +76,24 @@ pub struct Settings {
     pub snap: bool,
     /// Наборы панелей: имя → id панелей.
     pub sets: BTreeMap<String, Vec<String>>,
+    /// Звук нажатий на панелях.
+    pub sound: bool,
+    /// Громкость звуков программы, 0–100.
+    pub sound_volume: u32,
+    /// Свои WAV-файлы (путь от папки настроек); пусто — встроенный щелчок, `none` — без звука.
+    pub sound_key: String,
+    pub sound_delete: String,
+    pub sound_system: String,
+    /// Значок клавиатуры возле текстового курсора.
+    pub caret_icon: bool,
+    /// Через сколько секунд значок прячется (0 — не прятать).
+    pub caret_icon_timeout: f32,
+    /// Какую панель открывает значок.
+    pub caret_icon_panel: String,
+    /// Ставить открытую панель под курсором (иначе — на её обычное место).
+    pub caret_panel_near: bool,
+    /// Размер значка, точки.
+    pub caret_icon_size: f32,
     /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
     pub pen_windows_gestures: bool,
     pub theme: Theme,
@@ -96,6 +114,16 @@ impl Default for Settings {
             circle_degrees: 300.0,
             snap: true,
             sets: BTreeMap::new(),
+            sound: false,
+            sound_volume: 40,
+            sound_key: String::new(),
+            sound_delete: String::new(),
+            sound_system: String::new(),
+            caret_icon: true,
+            caret_icon_timeout: 4.0,
+            caret_icon_panel: "keyboard".into(),
+            caret_panel_near: false,
+            caret_icon_size: 34.0,
             pen_windows_gestures: false,
             theme: Theme::default(),
         }

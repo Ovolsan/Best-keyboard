@@ -4,15 +4,16 @@
 //! если оно уже занято (Windows прислала сообщение изнутри другого обработчика),
 //! сообщение уходит обработчику по умолчанию.
 
-use crate::action::{Action, Lang};
+use crate::action::{Action, Lang, ScaleTo};
 use crate::autostart;
 use crate::winutil;
 use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
-use crate::gesture;
+use crate::gesture::{self, Dir};
 use crate::input;
 use crate::keys::{self, Labels};
 use crate::panel::{Kind, ModState, Panel, Phase, Touch, View};
-use crate::render::{Gfx, Surface};
+use crate::render::{Align, Gfx, Rect as Box2, Surface, TextStyle};
+use crate::sound;
 use crate::tray::Tray;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -210,6 +211,23 @@ struct App {
     last_fg: HWND,
     /// Для какой панели и кнопки открыто меню.
     menu_ctx: Option<(usize, Option<usize>)>,
+    /// Значок клавиатуры возле текстового курсора.
+    caret: Option<CaretIcon>,
+    /// Звук нажатий (если включён) и настройки, из которых он собран.
+    sound: Option<(sound::Player, SoundKey)>,
+}
+
+type SoundKey = (u32, String, String, String);
+
+/// Значок у текстового курсора: маленькое круглое окно, по касанию открывает панель.
+struct CaretIcon {
+    hwnd: HWND,
+    surface: Surface,
+    visible: bool,
+    shown_at: Instant,
+    /// Окно и точка курсора, где значок показывался последний раз: новый показ — только при «прыжке» курсора.
+    last: Option<(HWND, POINT)>,
+    caret: RECT,
 }
 
 impl App {
@@ -245,7 +263,11 @@ impl App {
             auto_shown: HashSet::new(),
             last_fg: HWND::default(),
             menu_ctx: None,
+            caret: None,
+            sound: None,
         };
+        app.caret = app.create_caret_icon().ok();
+        app.update_sound();
         app.build_panels(loaded.panels, &mut errors);
         app.report(&errors, false);
         Ok(app)
@@ -443,6 +465,12 @@ impl App {
     // --- Касания -----------------------------------------------------------------------------
 
     fn pointer(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.caret.as_ref().is_some_and(|c| c.hwnd == hwnd) {
+            if msg == WM_POINTERUP {
+                self.caret_tap();
+            }
+            return Some(LRESULT(0));
+        }
         let i = self.panels.iter().position(|p| p.hwnd == hwnd)?;
         let id = (wp.0 & 0xFFFF) as u32;
         let flags = ((wp.0 >> 16) & 0xFFFF) as u32;
@@ -469,6 +497,7 @@ impl App {
         }
         let kind = pointer_kind(id);
         let long_ms = self.settings.long_press_ms;
+        self.click_sound(i, x, y);
         let p = &mut self.panels[i];
         // Второй палец на панели — перетаскивание всей панели двумя пальцами.
         // Кнопка под первым пальцем при этом не срабатывает.
@@ -594,8 +623,14 @@ impl App {
                     }
                 }
                 let circled = s.circles.then(|| t.circle.done(s.circle_degrees)).flatten().filter(|&cw| def.circle(cw).is_some());
-                let horizontal = dx.abs() >= dy.abs();
-                let slides = def.slider.as_ref().is_some_and(|sl| if horizontal { sl.horizontal() } else { sl.vertical() });
+                // Слайдер — только если вести почти по его оси (±22,5°) и в этом направлении нет
+                // своего свайпа: движения в углы и свайпы остаются свайпами.
+                let exact = gesture::exact(dx, dy);
+                let horizontal = matches!(exact, Dir::E | Dir::W);
+                let along = horizontal || matches!(exact, Dir::N | Dir::S);
+                let slides = along
+                    && def.swipe_for(exact, shift).is_none()
+                    && def.slider.as_ref().is_some_and(|sl| if horizontal { sl.horizontal() } else { sl.vertical() });
                 let (phase, dir) = match t.phase {
                     // Обведённый круг уже не отменяется: можно спокойно довести линию.
                     Phase::Circled(cw) => (Phase::Circled(cw), None),
@@ -863,6 +898,7 @@ impl App {
             Action::Release(vks) => vks.iter().for_each(|&vk| input::release(vk)),
             Action::Set(name) => self.apply_set(name),
             Action::Edit => self.open_editor(Some(from), None, false),
+            Action::Scale(to) => self.scale_action(from, to),
             Action::Quit => unsafe {
                 let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
@@ -1011,6 +1047,7 @@ impl App {
             self.render_all();
         }
         self.check_foreground();
+        self.check_caret();
     }
 
     fn run_deferred(&mut self) {
@@ -1043,6 +1080,11 @@ impl App {
             self.gfx.set_font(&self.settings.font);
         }
         PEN_GESTURES_OFF.store(!self.settings.pen_windows_gestures, Ordering::Relaxed);
+        self.update_sound();
+        if let Some(c) = self.caret.as_mut() {
+            // Новые размер и цвета значка — при следующем показе.
+            c.last = None;
+        }
 
         // Панели, файлы которых исчезли или сломались (тогда оставляем как было, ошибка уже в списке).
         let broken: HashSet<String> = errors.iter().filter_map(|e| e.split_once(".toml:").map(|(id, _)| id.to_string())).collect();
@@ -1121,9 +1163,27 @@ impl App {
 
     /// Масштаб панели: `factor` > 1 — крупнее; `None` — обычный размер.
     fn scale_panel(&mut self, i: usize, factor: Option<f32>) {
+        let to = factor.map(|f| self.panels[i].scale * f).unwrap_or(1.0);
+        self.scale_panel_to(i, to);
+    }
+
+    /// Действие `scale:`: шаг, одно значение или следующее значение из списка по кругу.
+    fn scale_action(&mut self, i: usize, to: &ScaleTo) {
+        let cur = self.panels[i].scale;
+        let next = match to {
+            ScaleTo::Step(f) => cur * f,
+            ScaleTo::Values(v) => match v.iter().position(|x| (x - cur).abs() < 0.01) {
+                Some(n) => v[(n + 1) % v.len()],
+                None => v[0],
+            },
+        };
+        self.scale_panel_to(i, next);
+    }
+
+    fn scale_panel_to(&mut self, i: usize, scale: f32) {
         let p = &mut self.panels[i];
         let (w, h) = p.size();
-        p.scale = factor.map(|f| (p.scale * f).clamp(0.4, 3.0)).unwrap_or(1.0);
+        p.scale = scale.clamp(0.3, 4.0);
         // Масштаб от центра, чтобы панель не «уезжала».
         let (nw, nh) = p.size();
         p.pos = (p.pos.0 + (w - nw) / 2, p.pos.1 + (h - nh) / 2);
@@ -1205,6 +1265,169 @@ impl App {
             self.save();
             self.render_all();
         }
+    }
+
+    // --- Значок у текстового курсора --------------------------------------------------------
+
+    fn create_caret_icon(&self) -> Result<CaretIcon> {
+        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        unsafe {
+            let hwnd = CreateWindowExW(ex, PANEL_CLASS, w!("Best keyboard: значок"), WS_POPUP, 0, 0, 1, 1, None, None, Some(self.hinst), None)?;
+            if !self.settings.pen_windows_gestures {
+                quiet_pen(hwnd);
+            }
+            Ok(CaretIcon {
+                hwnd,
+                surface: Surface::new(&self.gfx)?,
+                visible: false,
+                shown_at: Instant::now(),
+                last: None,
+                caret: RECT::default(),
+            })
+        }
+    }
+
+    /// Раз в четверть секунды: где текстовый курсор. Значок появляется рядом, когда курсор
+    /// «прыгнул» (новое поле, щелчок в другом месте), и прячется по таймеру.
+    fn check_caret(&mut self) {
+        let target = self.settings.caret_icon_panel.clone();
+        let target_shown = self.find(&target).is_some_and(|i| self.panels[i].visible);
+        let enabled = self.settings.caret_icon;
+        let timeout = self.settings.caret_icon_timeout;
+        let fg = unsafe { GetForegroundWindow() };
+        // Пока активны наши окна (меню), ничего не меняем.
+        if winutil::pid_of_window(fg) == self.pid {
+            return;
+        }
+        let found = if enabled { winutil::caret() } else { None };
+        let Some(c) = self.caret.as_mut() else { return };
+        let Some((hwnd, r)) = found else {
+            c.last = None;
+            return self.hide_caret_icon();
+        };
+        let anchor = POINT { x: r.right, y: r.bottom };
+        let jumped = match c.last {
+            Some((h, p)) => h != hwnd || (p.y - anchor.y).abs() > 30 || (p.x - anchor.x).abs() > 200,
+            None => true,
+        };
+        c.last = Some((hwnd, anchor));
+        c.caret = r;
+        if target_shown {
+            return self.hide_caret_icon();
+        }
+        if jumped {
+            c.shown_at = Instant::now();
+            self.show_caret_icon();
+        } else if c.visible && timeout > 0.0 && c.shown_at.elapsed().as_secs_f32() > timeout {
+            self.hide_caret_icon();
+        } else if c.visible {
+            // Курсор сдвинулся немного (печатают) — значок едет следом.
+            self.show_caret_icon();
+        }
+    }
+
+    fn show_caret_icon(&mut self) {
+        let theme = self.settings.theme.clone();
+        let Some(c) = self.caret.as_mut() else { return };
+        let dpi = unsafe { GetDpiForWindow(c.hwnd) }.max(96) as f32 / 96.0;
+        let size = (self.settings.caret_icon_size.clamp(16.0, 120.0) * dpi).round() as i32;
+        // Справа снизу от курсора, но в пределах экрана.
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: c.caret.right, y: c.caret.bottom }, MONITOR_DEFAULTTONEAREST), &mut mi);
+        }
+        let wa = mi.rcWork;
+        let x = (c.caret.right + (4.0 * dpi) as i32).clamp(wa.left, wa.right - size);
+        let mut y = c.caret.bottom + (2.0 * dpi) as i32;
+        if y + size > wa.bottom {
+            y = c.caret.top - size - (2.0 * dpi) as i32;
+        }
+        let s = size as f32;
+        let painted = c.surface.paint(&self.gfx, size, size, |p| {
+            let r = Box2 { l: 0.5, t: 0.5, r: s - 0.5, b: s - 0.5 };
+            p.ellipse(r, theme.key_accent);
+            let style = TextStyle { size: s * 0.5, bold: false, h: Align::Center, v: Align::Center, color: theme.text, max_w: s, max_h: s, icon: true };
+            p.text("\u{E765}", r, &style);
+        });
+        if painted.is_err() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(c.hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let _ = c.surface.present(c.hwnd, 235);
+        if !c.visible {
+            c.visible = true;
+            unsafe {
+                let _ = ShowWindow(c.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn hide_caret_icon(&mut self) {
+        if let Some(c) = self.caret.as_mut().filter(|c| c.visible) {
+            c.visible = false;
+            unsafe {
+                let _ = ShowWindow(c.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Касание значка: показать выбранную панель (по желанию — под курсором).
+    fn caret_tap(&mut self) {
+        let caret = self.caret.as_ref().map(|c| c.caret).unwrap_or_default();
+        self.hide_caret_icon();
+        let id = self.settings.caret_icon_panel.clone();
+        let Some(i) = self.find(&id) else { return self.unknown_panel(&id) };
+        if self.settings.caret_panel_near {
+            let (w, h) = self.panels[i].size();
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            unsafe {
+                let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: caret.left, y: caret.bottom }, MONITOR_DEFAULTTONEAREST), &mut mi);
+            }
+            let wa = mi.rcWork;
+            let x = (caret.left - w / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+            // Под курсором, а если не помещается — над ним.
+            let y = if caret.bottom + 12 + h <= wa.bottom { caret.bottom + 12 } else { (caret.top - 12 - h).max(wa.top) };
+            self.panels[i].pos = (x, y);
+            move_window(&self.panels[i]);
+        }
+        self.set_visible(i, true);
+        self.render_all();
+    }
+
+    // --- Звук ---------------------------------------------------------------------------------
+
+    /// Собирает звуки заново, только если их настройки поменялись.
+    fn update_sound(&mut self) {
+        let s = &self.settings;
+        if !s.sound {
+            self.sound = None;
+            return;
+        }
+        let key: SoundKey = (s.sound_volume, s.sound_key.clone(), s.sound_delete.clone(), s.sound_system.clone());
+        if self.sound.as_ref().is_some_and(|(_, k)| *k == key) {
+            return;
+        }
+        // Старый проигрыватель останавливает звук, пока его буферы ещё живы.
+        self.sound = None;
+        let player = sound::Player::new(&self.dir, [&key.1, &key.2, &key.3], key.0);
+        self.sound = Some((player, key));
+    }
+
+    /// Щелчок при касании кнопки — сразу, не дожидаясь отпускания.
+    fn click_sound(&self, i: usize, x: i32, y: i32) {
+        let Some((player, _)) = &self.sound else { return };
+        let p = &self.panels[i];
+        let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1) else { return };
+        let (tap, _) = p.def.keys[k].tap_for(self.shift_on());
+        let kind = match tap.first() {
+            Some(Action::Keys(v)) if v.len() == 1 && keys::is_delete(v[0]) => sound::Kind::Delete,
+            Some(Action::Keys(v)) if v.len() == 1 && keys::is_char_key(v[0]) => sound::Kind::Key,
+            Some(Action::Text(_)) => sound::Kind::Key,
+            _ => sound::Kind::System,
+        };
+        player.play(kind);
     }
 
     /// Прилипание при перетаскивании: к краям рабочей области экрана и к соседним панелям.

@@ -2,7 +2,7 @@
 //!
 //! Примеры строк: `ctrl+c`, `text:вс `, `mod:shift`, `toggle:ctrl`, `hold:space`,
 //! `press:shift`, `release:shift`, `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`,
-//! `set:Работа`, `panels`, `lang`, `lang:prev`, `lang:ru`, `menu`, `move`, `edit`.
+//! `set:Работа`, `panels`, `lang`, `lang:prev`, `lang:ru`, `scale:1.5`, `scale:1,1.5,2`, `menu`, `move`, `edit`.
 
 use crate::keys;
 
@@ -34,6 +34,8 @@ pub enum Action {
     Set(String),
     /// Открыть редактор этой панели.
     Edit,
+    /// Масштаб этой панели.
+    Scale(ScaleTo),
     /// Показать или спрятать все незакреплённые панели.
     TogglePanels,
     /// Язык ввода в активном окне: следующий, предыдущий или конкретный.
@@ -42,6 +44,14 @@ pub enum Action {
     /// Перетаскивать панель (для долгого нажатия).
     Move,
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScaleTo {
+    /// Умножить на множитель (`scale:+` / `scale:-`).
+    Step(f32),
+    /// Одно значение — поставить его; несколько — переключать по кругу.
+    Values(Vec<f32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +83,7 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("release", a) => Action::Release(combo(&need(a)?)?),
         ("set", a) => Action::Set(need(a)?),
         ("edit", None) => Action::Edit,
+        ("scale", a) => Action::Scale(parse_scale(&need(a)?).ok_or_else(|| format!("«{s}»: масштаб — например scale:1.5, scale:1,1.5,2, scale:120%, scale:+ или scale:-"))?),
         ("wait", a) => Action::Wait(need(a)?.parse().map_err(|_| format!("«{s}»: пауза задаётся в миллисекундах"))?),
         ("run", a) => Action::Run(need(a)?),
         ("panel", a) => Action::PanelToggle(need(a)?),
@@ -95,6 +106,27 @@ pub fn parse(s: &str) -> Result<Action, String> {
         (h, Some(_)) => return Err(format!("«{s}»: неизвестное действие «{h}:»")),
     };
     Ok(action)
+}
+
+/// `+`, `-`, `1.5`, `120%`, `1, 1.5, 2`.
+fn parse_scale(a: &str) -> Option<ScaleTo> {
+    match a.trim() {
+        "+" => return Some(ScaleTo::Step(1.15)),
+        "-" => return Some(ScaleTo::Step(1.0 / 1.15)),
+        _ => {}
+    }
+    let values: Option<Vec<f32>> = a
+        .split([',', ';'])
+        .map(|v| {
+            let v = v.trim();
+            let n = match v.strip_suffix('%') {
+                Some(p) => p.trim().replace(',', ".").parse::<f32>().ok()? / 100.0,
+                None => v.parse::<f32>().ok()?,
+            };
+            (0.3..=4.0).contains(&n).then_some(n)
+        })
+        .collect();
+    values.filter(|v| !v.is_empty()).map(ScaleTo::Values)
 }
 
 fn one_key(name: &str) -> Result<u16, String> {
@@ -148,6 +180,9 @@ mod tests {
         assert_eq!(parse("panels"), Ok(Action::TogglePanels));
         assert_eq!(parse("lang"), Ok(Action::Language(Lang::Next)));
         assert_eq!(parse("lang:prev"), Ok(Action::Language(Lang::Prev)));
+        assert_eq!(parse("scale:+"), Ok(Action::Scale(ScaleTo::Step(1.15))));
+        assert_eq!(parse("scale:1, 1.5,200%"), Ok(Action::Scale(ScaleTo::Values(vec![1.0, 1.5, 2.0]))));
+        assert!(parse("scale:9").is_err());
         assert_eq!(parse("lang:ru"), Ok(Action::Language(Lang::Code("RU".into()))));
         assert!(parse("panel:").is_err());
         assert!(parse("blah:1").is_err());

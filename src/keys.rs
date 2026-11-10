@@ -108,6 +108,15 @@ pub fn is_modifier(vk: u16) -> bool {
     )
 }
 
+pub fn is_delete(vk: u16) -> bool {
+    matches!(VIRTUAL_KEY(vk), VK_BACK | VK_DELETE)
+}
+
+/// Клавиша печатает символ: буква, цифра, знак, пробел, цифровой блок.
+pub fn is_char_key(vk: u16) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2) || vk == VK_SPACE.0
+}
+
 pub fn is_shift(vk: u16) -> bool {
     matches!(VIRTUAL_KEY(vk), VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
 }

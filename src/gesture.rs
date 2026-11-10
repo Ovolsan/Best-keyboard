@@ -39,6 +39,12 @@ impl Dir {
     }
 }
 
+/// Точное направление движения — один из восьми секторов по 45°.
+pub fn exact(dx: f32, dy: f32) -> Dir {
+    let angle = (-dy).atan2(dx).to_degrees();
+    Dir::from_sector((angle / 45.0).round() as i32)
+}
+
 /// Выбирает направление свайпа по смещению (экранные координаты, y вниз).
 /// Если в точном направлении ничего нет, берётся ближайшее соседнее.
 pub fn pick(dx: f32, dy: f32, has: impl Fn(Dir) -> bool) -> Option<Dir> {
@@ -134,6 +140,14 @@ mod tests {
             c.update(i as f32 * 3.0, 0.5, 2.0);
         }
         assert_eq!(c.done(300.0), None);
+    }
+
+    #[test]
+    fn exact_sector() {
+        assert_eq!(exact(10.0, -10.0), Dir::NE);
+        assert_eq!(exact(10.0, -3.0), Dir::E);
+        assert_eq!(exact(-10.0, -8.0), Dir::NW);
+        assert_eq!(exact(0.5, 10.0), Dir::S);
     }
 
     #[test]

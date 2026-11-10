@@ -27,6 +27,17 @@ snap = true
 # («зажатие = правый клик», флики, круги-отклики). В других программах всё работает как обычно.
 pen_windows_gestures = false
 
+# Значок клавиатуры возле текстового курсора: какую панель открывает и через сколько секунд прячется (0 — не прятать).
+caret_icon = true
+caret_icon_panel = "keyboard"
+caret_icon_timeout = 4
+# Ставить открытую по значку панель прямо под курсором.
+caret_panel_near = false
+
+# Звук нажатий: громкость 0–100; свои WAV — sound_key / sound_delete / sound_system (none — без звука).
+sound = false
+sound_volume = 40
+
 # Цвета: #RRGGBB или #RRGGBBAA (последние две цифры — непрозрачность).
 [theme]
 background = "#01202B"

@@ -6,7 +6,7 @@ mod doc;
 
 use crate::config::{self, Color, Icon, Settings};
 use crate::action::{self, Action, Lang};
-use crate::{autostart, import, keys, winutil};
+use crate::{autostart, import, keys, sound, winutil};
 use doc::{Act, EdKey, EdPanel, PLACES, PanelDoc, Slot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -445,7 +445,7 @@ impl eframe::App for Editor {
 
         match self.tab {
             Tab::Panels => self.panels_tab(ui),
-            Tab::Settings => self.settings.ui(ui),
+            Tab::Settings => self.settings.ui(ui, &self.panel_list, &self.dir),
             Tab::Sets => self.sets_tab(ui),
         }
         if self.icon_picker {
@@ -1659,7 +1659,7 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
     }
     ui.add_space(4.0);
     ui.collapsing("Что можно написать", |ui| {
-        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\npanels, menu, move, hide, edit — служебные");
+        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
     });
 }
 
@@ -1680,6 +1680,9 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("menu", "Меню программы"),
     ("move", "Перетаскивать панель (для долгого)"),
     ("edit", "Открыть редактор этой панели"),
+    ("scale:1,1.5,2", "Масштаб панели: 100% → 150% → 200%"),
+    ("scale:+", "Панель крупнее"),
+    ("scale:-", "Панель мельче"),
 ];
 
 const POPULAR_ICONS: &[(u32, &str)] = &[
@@ -1764,6 +1767,7 @@ fn pretty(step: &str) -> String {
         Ok(Action::Move) => "✥".into(),
         Ok(Action::HideSelf) => "✕".into(),
         Ok(Action::Edit) => "✎".into(),
+        Ok(Action::Scale(_)) => "🔍".into(),
         Ok(Action::Quit) => "⏻".into(),
         Ok(Action::Wait(ms)) => format!("⏱{ms}"),
         Ok(Action::Run(c)) => format!("▶ {c}"),
@@ -2033,6 +2037,8 @@ struct SettingsDoc {
     error: Option<String>,
     sets: Vec<(String, Vec<String>)>,
     new_set: String,
+    /// Проигрыватель для кнопки ▶ (держится, пока звучит).
+    preview: Option<sound::Player>,
 }
 
 impl SettingsDoc {
@@ -2045,7 +2051,7 @@ impl SettingsDoc {
             (Err(e), _) => (DocumentMut::new(), Settings::default(), Some(format!("settings.toml: {e}"))),
         };
         let sets = values.sets.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let mut s = SettingsDoc { path, doc, values, last: None, dirty_at: None, error, sets, new_set: String::new() };
+        let mut s = SettingsDoc { path, doc, values, last: None, dirty_at: None, error, sets, new_set: String::new(), preview: None };
         s.last = Some(s.render());
         s
     }
@@ -2071,6 +2077,20 @@ impl SettingsDoc {
         d["circles"] = toml_edit::value(v.circles);
         d["snap"] = toml_edit::value(v.snap);
         d["pen_windows_gestures"] = toml_edit::value(v.pen_windows_gestures);
+        d["sound"] = toml_edit::value(v.sound);
+        d["sound_volume"] = toml_edit::value(v.sound_volume as i64);
+        for (k, s) in [("sound_key", &v.sound_key), ("sound_delete", &v.sound_delete), ("sound_system", &v.sound_system)] {
+            if s.is_empty() {
+                d.remove(k);
+            } else {
+                d[k] = toml_edit::value(s.as_str());
+            }
+        }
+        d["caret_icon"] = toml_edit::value(v.caret_icon);
+        d["caret_icon_timeout"] = toml_edit::value(((v.caret_icon_timeout as f64) * 10.0).round() / 10.0);
+        d["caret_icon_panel"] = toml_edit::value(v.caret_icon_panel.as_str());
+        d["caret_panel_near"] = toml_edit::value(v.caret_panel_near);
+        d["caret_icon_size"] = toml_edit::value(v.caret_icon_size.round() as i64);
         if !d.contains_key("theme") {
             d["theme"] = toml_edit::table();
         }
@@ -2130,7 +2150,7 @@ impl SettingsDoc {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) {
+    fn ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)], dir: &Path) {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let v = &mut self.values;
@@ -2166,6 +2186,65 @@ impl SettingsDoc {
                     ui.label("Жесты пера Windows на панелях");
                     ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
                     ui.end_row();
+                });
+                ui.add_space(12.0);
+                ui.heading("Значок у текстового курсора");
+                ui.weak("Когда курсор встаёт в поле ввода, рядом появляется значок клавиатуры; касание открывает выбранную панель.");
+                egui::Grid::new("caret").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("Значок");
+                    ui.checkbox(&mut v.caret_icon, "показывать");
+                    ui.end_row();
+                    ui.label("Открывает панель");
+                    let name = panels.iter().find(|(id, _)| *id == v.caret_icon_panel).map(|(_, n)| n.clone()).unwrap_or_else(|| v.caret_icon_panel.clone());
+                    egui::ComboBox::from_id_salt("caret_panel").selected_text(name).show_ui(ui, |ui| {
+                        for (id, n) in panels {
+                            ui.selectable_value(&mut v.caret_icon_panel, id.clone(), n);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Прятать через");
+                    ui.add(egui::Slider::new(&mut v.caret_icon_timeout, 0.0..=30.0).step_by(0.5).suffix(" с")).on_hover_text("0 — не прятать");
+                    ui.end_row();
+                    ui.label("Размер значка");
+                    ui.add(egui::Slider::new(&mut v.caret_icon_size, 16.0..=96.0).suffix(" т."));
+                    ui.end_row();
+                    ui.label("Панель");
+                    ui.checkbox(&mut v.caret_panel_near, "ставить под курсором");
+                    ui.end_row();
+                });
+                ui.add_space(12.0);
+                ui.heading("Звук нажатий");
+                egui::Grid::new("sound").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("Звук");
+                    ui.checkbox(&mut v.sound, "щёлкать при касании кнопок");
+                    ui.end_row();
+                    ui.label("Громкость");
+                    ui.add(egui::Slider::new(&mut v.sound_volume, 0..=100).suffix("%"));
+                    ui.end_row();
+                    let mut play = None;
+                    for (kind, file) in sound::Kind::ALL.into_iter().zip([&mut v.sound_key, &mut v.sound_delete, &mut v.sound_system]) {
+                        ui.label(kind.title());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(file).hint_text("встроенный щелчок").desired_width(170.0))
+                                .on_hover_text("Пусто — встроенный щелчок, none — без звука, или WAV-файл");
+                            if ui.button("Обзор…").clicked()
+                                && let Some(path) = open_file_dialog("Звук нажатия", "Звуки WAV", "*.wav")
+                            {
+                                *file = path.display().to_string();
+                            }
+                            if ui.button("▶").on_hover_text("Послушать").clicked() {
+                                play = Some(kind);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(kind) = play {
+                        // Прежний проигрыватель останавливается раньше, чем создаётся новый.
+                        drop(self.preview.take());
+                        let p = sound::Player::new(dir, [&v.sound_key, &v.sound_delete, &v.sound_system], v.sound_volume);
+                        p.play(kind);
+                        self.preview = Some(p);
+                    }
                 });
                 ui.add_space(12.0);
                 ui.heading("Вид");

@@ -1,6 +1,6 @@
 //! Окно панели: расположение кнопок, касания и отрисовка.
 
-use crate::action::{Action, Lang};
+use crate::action::{Action, Lang, ScaleTo};
 use crate::config::{Color, Icon, KeyDef, PanelDef, Theme};
 use crate::gesture::{Circle, Dir};
 use crate::keys::{self, Labels};
@@ -414,6 +414,8 @@ fn auto_label(actions: &[Action], v: &View, hint: bool) -> String {
         }
         Action::Set(name) => name.clone(),
         Action::Edit => "✎".into(),
+        Action::Scale(ScaleTo::Step(f)) => if *f > 1.0 { "🔍+".into() } else { "🔍−".into() },
+        Action::Scale(ScaleTo::Values(v)) => v.iter().map(|x| format!("{:.0}%", x * 100.0)).collect::<Vec<_>>().join("/"),
         Action::Language(Lang::Next) => v.labels.lang.clone(),
         Action::Language(Lang::Prev) => format!("◂{}", v.labels.lang),
         Action::Language(Lang::Code(code)) => code.clone(),

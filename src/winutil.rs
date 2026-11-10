@@ -56,6 +56,45 @@ pub fn is_shell_window(hwnd: HWND) -> bool {
     )
 }
 
+/// Текстовый курсор активного окна: окно, в котором он стоит, и его прямоугольник на экране.
+/// Сначала системный курсор (классические программы), потом курсор через специальные
+/// возможности (MSAA) — так его видно в браузерах, Office и многих новых программах.
+pub fn caret() -> Option<(HWND, windows::Win32::Foundation::RECT)> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, OBJID_CARET};
+    use windows::core::Interface;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let _ = GetGUIThreadInfo(tid, &mut gti);
+        let rc = gti.rcCaret;
+        if !gti.hwndCaret.is_invalid() && rc.bottom > rc.top {
+            let mut a = POINT { x: rc.left, y: rc.top };
+            let mut b = POINT { x: rc.right.max(rc.left + 1), y: rc.bottom };
+            let _ = ClientToScreen(gti.hwndCaret, &mut a);
+            let _ = ClientToScreen(gti.hwndCaret, &mut b);
+            return Some((gti.hwndCaret, RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }));
+        }
+        let target = if gti.hwndFocus.is_invalid() { fg } else { gti.hwndFocus };
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(target, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let acc = IAccessible::from_raw(raw);
+        let (mut l, mut t, mut w, mut h) = (0, 0, 0, 0);
+        acc.accLocation(&mut l, &mut t, &mut w, &mut h, &VARIANT::from(0i32)).ok()?;
+        (h > 0 && (l, t) != (0, 0)).then_some((target, RECT { left: l, top: t, right: l + w.max(1), bottom: t + h }))
+    }
+}
+
 /// Текст из буфера обмена Windows.
 pub fn clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
