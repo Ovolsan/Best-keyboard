@@ -189,23 +189,24 @@ impl Panel {
             Some(Phase::Circled(cw)) => key.circle(cw).map(|a| circle_label(&a, v)),
             _ => None,
         };
-        // Пока включён Shift, кнопка показывает свой слой Shift (если он задан).
-        let shift = v.labels.shift;
-        let layer = key.shift.as_deref().filter(|_| shift);
-        let (tap, _) = key.tap_for(shift);
-        let icon = layer.and_then(|l| l.icon.clone()).or_else(|| key.icon.clone()).filter(|_| circled.is_none());
-        let own_label = layer.and_then(|l| l.label.clone()).or_else(|| key.label.clone());
-        let auto = || if icon.is_some() { String::new() } else { auto_label(tap, v, false) };
-        let label = circled.unwrap_or_else(|| own_label.unwrap_or_else(auto));
+        // Кнопка показывает свой слой раскладки и слой Shift (если они заданы).
+        let (shift, lang) = (v.labels.shift, v.labels.lang.as_str());
+        // Действия слоя Shift выполняются с отпущенным Shift — и подписи к ним без Shift.
+        let plain = Labels { shift: false, ..v.labels.clone() };
+        let pv = View { labels: &plain, ..*v };
+        let face = key.face_for(shift, lang);
+        let icon = face.icon.cloned().filter(|_| circled.is_none());
+        let auto = || if icon.is_some() { String::new() } else { auto_label(face.tap, if face.shifted { &pv } else { v }, false) };
+        let label = circled.unwrap_or_else(|| face.label.map(str::to_string).unwrap_or_else(auto));
         let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
         let hints: Vec<Hint> = Dir::ALL
             .into_iter()
             .filter_map(|d| {
-                if let Some((s, _)) = key.swipe_for(d, shift) {
+                if let Some((s, shifted)) = key.swipe_for(d, shift, lang) {
                     let text = match (&s.label, &s.icon) {
                         (Some(l), _) => l.clone(),
                         (None, Some(_)) => String::new(),
-                        (None, None) => auto_label(&s.actions, v, true),
+                        (None, None) => auto_label(&s.actions, if shifted { &pv } else { v }, true),
                     };
                     return Some(Hint { dir: d, text, icon: s.icon.clone(), active: swiping == Some(d) });
                 }
@@ -398,7 +399,10 @@ fn auto_label(actions: &[Action], v: &View, hint: bool) -> String {
         Action::Keys(vks) => {
             let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
             let tail: Vec<String> = rest.iter().map(|&k| keys::latin_label(k)).collect();
-            if hint {
+            if mods.iter().all(|&m| keys::is_shift(m)) && let [k] = rest.as_slice() && keys::is_char_key(*k) && keys::name_label(*k).is_none() {
+                // Shift+2 — это «@» (в своей раскладке): показываем сам символ.
+                Labels { shift: true, ..v.labels.clone() }.key(*k)
+            } else if hint {
                 let prefix: String = mods.iter().map(|&m| keys::short_modifier(m)).collect();
                 format!("{prefix}{}", tail.join("+"))
             } else {

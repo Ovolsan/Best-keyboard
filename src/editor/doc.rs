@@ -130,11 +130,59 @@ pub struct EdKey {
     pub icon_size: Option<f32>,
     pub icon_offset: Option<[f32; 2]>,
     pub slide_step: Option<f32>,
-    /// Слой Shift: подпись, значок, нажатие и свайпы (остальные места не используются).
-    pub shift_label: Option<String>,
-    pub shift_icon: Option<String>,
-    pub shift_slots: [Act; SLOTS],
+    /// Слои Shift и раскладок: подпись, значок, нажатие и свайпы (остальные места не используются).
+    /// Обычного общего слоя здесь нет — это поля самой кнопки.
+    pub layers: Vec<(LayerSel, EdLayer)>,
 }
+
+/// Какой слой кнопки: общий или своей раскладки (язык заглавными, "RU"), обычный или с Shift.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerSel {
+    pub lang: Option<String>,
+    pub shift: bool,
+}
+
+impl LayerSel {
+    pub fn is_base(&self) -> bool {
+        self.lang.is_none() && !self.shift
+    }
+
+    /// Откуда берётся то, что в этом слое не задано, — от частного к общему (как в программе):
+    /// раскладка+Shift → Shift → раскладка → обычный.
+    pub fn fallbacks(&self) -> Vec<LayerSel> {
+        let base = LayerSel::default();
+        match (&self.lang, self.shift) {
+            (Some(l), true) => vec![LayerSel { lang: None, shift: true }, LayerSel { lang: Some(l.clone()), shift: false }, base],
+            (None, true) | (Some(_), false) => vec![base],
+            (None, false) => Vec::new(),
+        }
+    }
+
+    /// Название для заголовков: «RU, с Shift».
+    pub fn title(&self) -> String {
+        match (&self.lang, self.shift) {
+            (Some(l), true) => format!("{l}, с Shift"),
+            (Some(l), false) => l.clone(),
+            (None, true) => "с Shift".into(),
+            (None, false) => "обычный".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EdLayer {
+    pub label: Option<String>,
+    pub icon: Option<String>,
+    pub slots: [Act; SLOTS],
+}
+
+impl EdLayer {
+    pub fn is_empty(&self) -> bool {
+        self.label.as_deref().unwrap_or("").is_empty() && self.icon.as_deref().unwrap_or("").is_empty() && self.slots.iter().all(Act::is_empty)
+    }
+}
+
+static NO_ACT: Act = Act { steps: Vec::new(), label: None, icon: None };
 
 impl Default for EdKey {
     fn default() -> EdKey {
@@ -151,9 +199,7 @@ impl Default for EdKey {
             icon_size: None,
             icon_offset: None,
             slide_step: None,
-            shift_label: None,
-            shift_icon: None,
-            shift_slots: Default::default(),
+            layers: Vec::new(),
         }
     }
 }
@@ -167,13 +213,84 @@ impl EdKey {
         &mut self.slots[s as usize]
     }
 
-    /// Место действия в обычном слое или в слое Shift.
-    pub fn layer_slot(&self, shift: bool, s: Slot) -> &Act {
-        if shift { &self.shift_slots[s as usize] } else { &self.slots[s as usize] }
+    pub fn layer(&self, sel: &LayerSel) -> Option<&EdLayer> {
+        self.layers.iter().find(|(s, _)| s == sel).map(|(_, l)| l)
     }
 
-    pub fn layer_slot_mut(&mut self, shift: bool, s: Slot) -> &mut Act {
-        if shift { &mut self.shift_slots[s as usize] } else { &mut self.slots[s as usize] }
+    /// Слой для правки; нет — создаётся (пустые потом убирает prune_layers). Не для обычного слоя.
+    fn layer_mut(&mut self, sel: &LayerSel) -> &mut EdLayer {
+        let i = match self.layers.iter().position(|(s, _)| s == sel) {
+            Some(i) => i,
+            None => {
+                self.layers.push((sel.clone(), EdLayer::default()));
+                self.layers.len() - 1
+            }
+        };
+        &mut self.layers[i].1
+    }
+
+    pub fn prune_layers(&mut self) {
+        self.layers.retain(|(_, l)| !l.is_empty());
+    }
+
+    /// Место действия в слое (пустое, если слоя нет).
+    pub fn layer_slot(&self, sel: &LayerSel, s: Slot) -> &Act {
+        if sel.is_base() {
+            return self.slot(s);
+        }
+        self.layer(sel).map(|l| &l.slots[s as usize]).unwrap_or(&NO_ACT)
+    }
+
+    pub fn layer_slot_mut(&mut self, sel: &LayerSel, s: Slot) -> &mut Act {
+        if sel.is_base() {
+            return self.slot_mut(s);
+        }
+        &mut self.layer_mut(sel).slots[s as usize]
+    }
+
+    pub fn layer_label(&self, sel: &LayerSel) -> Option<&String> {
+        if sel.is_base() { self.label.as_ref() } else { self.layer(sel).and_then(|l| l.label.as_ref()) }
+    }
+
+    pub fn layer_label_mut(&mut self, sel: &LayerSel) -> &mut Option<String> {
+        if sel.is_base() { &mut self.label } else { &mut self.layer_mut(sel).label }
+    }
+
+    pub fn layer_icon(&self, sel: &LayerSel) -> Option<&String> {
+        if sel.is_base() { self.icon.as_ref() } else { self.layer(sel).and_then(|l| l.icon.as_ref()) }
+    }
+
+    pub fn layer_icon_mut(&mut self, sel: &LayerSel) -> &mut Option<String> {
+        if sel.is_base() { &mut self.icon } else { &mut self.layer_mut(sel).icon }
+    }
+
+    /// Что сработает на месте s в слое sel, если там пусто, и из какого слоя оно возьмётся.
+    pub fn inherited(&self, sel: &LayerSel, s: Slot) -> Option<(&Act, LayerSel)> {
+        sel.fallbacks().into_iter().find_map(|f| {
+            let a = self.layer_slot(&f, s);
+            (!a.is_empty()).then_some((a, f))
+        })
+    }
+
+    /// Что действует на месте s в слое sel: своё или унаследованное.
+    pub fn effective(&self, sel: &LayerSel, s: Slot) -> Option<(&Act, LayerSel)> {
+        let own = self.layer_slot(sel, s);
+        if !own.is_empty() { Some((own, sel.clone())) } else { self.inherited(sel, s) }
+    }
+
+    /// Вид кнопки в слое: из самого частного слоя, где задана подпись, значок или нажатие (как в программе).
+    /// Возвращает подпись, значок и нажатие (с его слоем) для автоподписи.
+    pub fn face(&self, sel: &LayerSel) -> (Option<&String>, Option<&String>, Option<(&Act, LayerSel)>) {
+        let mut chain = vec![sel.clone()];
+        chain.extend(sel.fallbacks());
+        for f in &chain {
+            let (label, icon, tap) = (self.layer_label(f), self.layer_icon(f), self.layer_slot(f, Slot::Tap));
+            let tap = (!tap.is_empty()).then(|| (tap, f.clone()));
+            if label.is_some() || icon.is_some() || tap.is_some() || f.is_base() {
+                return (label, icon, tap.or_else(|| self.effective(f, Slot::Tap)));
+            }
+        }
+        (None, None, None)
     }
 
     pub fn has_slider(&self) -> bool {
@@ -273,6 +390,19 @@ fn act_of_item(item: Option<&Item>) -> Act {
     }
 }
 
+/// Слой из таблицы (обычной или встроенной): подпись, значок, нажатие и свайпы.
+fn layer_of_item(item: &Item) -> EdLayer {
+    let Some(t) = item.as_table_like() else { return EdLayer::default() };
+    let mut l = EdLayer { label: s(t.get("label")), icon: s(t.get("icon")), ..EdLayer::default() };
+    for slot in LAYER_SLOTS {
+        l.slots[slot as usize] = act_of_item(t.get(slot.key()));
+    }
+    l
+}
+
+/// Места, которые бывают в слоях: нажатие и восемь свайпов.
+pub const LAYER_SLOTS: [Slot; 9] = [Slot::Tap, Slot::N, Slot::NE, Slot::E, Slot::SE, Slot::S, Slot::SW, Slot::W, Slot::NW];
+
 fn key_of_table(t: &Table) -> EdKey {
     let mut k = EdKey {
         at: pair(t.get("at"), [0.0, 0.0]),
@@ -288,19 +418,18 @@ fn key_of_table(t: &Table) -> EdKey {
         ..EdKey::default()
     };
     if let Some(sh) = t.get("shift") {
-        let get = |key: &str| -> Option<Item> {
-            match sh {
-                Item::Value(Value::InlineTable(it)) => it.get(key).cloned().map(Item::Value),
-                Item::Table(tb) => tb.get(key).cloned(),
-                _ => None,
+        k.layers.push((LayerSel { lang: None, shift: true }, layer_of_item(sh)));
+    }
+    if let Some(langs) = t.get("lang").and_then(Item::as_table_like) {
+        for (code, item) in langs.iter() {
+            let lang = Some(code.trim().to_uppercase());
+            k.layers.push((LayerSel { lang: lang.clone(), shift: false }, layer_of_item(item)));
+            if let Some(sh) = item.as_table_like().and_then(|t| t.get("shift")) {
+                k.layers.push((LayerSel { lang, shift: true }, layer_of_item(sh)));
             }
-        };
-        k.shift_label = s(get("label").as_ref());
-        k.shift_icon = s(get("icon").as_ref());
-        for slot in Slot::ALL.into_iter().filter(|s| *s == Slot::Tap || s.is_swipe()) {
-            k.shift_slots[slot as usize] = act_of_item(get(slot.key()).as_ref());
         }
     }
+    k.prune_layers();
     for slot in Slot::ALL.into_iter().filter(|s| !s.is_slider()) {
         *k.slot_mut(slot) = act_of_item(t.get(slot.key()));
     }
@@ -514,6 +643,22 @@ fn act_value(a: &Act) -> Option<Value> {
     Some(Value::InlineTable(t))
 }
 
+fn layer_value(l: &EdLayer) -> InlineTable {
+    let mut t = InlineTable::new();
+    if let Some(v) = l.label.as_deref().filter(|v| !v.is_empty()) {
+        t.insert("label", Value::from(v));
+    }
+    if let Some(v) = l.icon.as_deref().filter(|v| !v.is_empty()) {
+        t.insert("icon", Value::from(v));
+    }
+    for slot in LAYER_SLOTS {
+        if let Some(v) = act_value(&l.slots[slot as usize]) {
+            t.insert(slot.key(), v);
+        }
+    }
+    t
+}
+
 fn write_key(t: &mut Table, k: &EdKey) {
     t["at"] = Item::Value(pair_value(k.at));
     if k.size == [1.0, 1.0] {
@@ -535,22 +680,33 @@ fn write_key(t: &mut Table, k: &EdKey) {
             t.remove("icon_offset");
         }
     }
-    let mut shift = InlineTable::new();
-    if let Some(l) = k.shift_label.as_deref().filter(|l| !l.is_empty()) {
-        shift.insert("label", Value::from(l));
-    }
-    if let Some(i) = k.shift_icon.as_deref().filter(|l| !l.is_empty()) {
-        shift.insert("icon", Value::from(i));
-    }
-    for slot in Slot::ALL.into_iter().filter(|s| *s == Slot::Tap || s.is_swipe()) {
-        if let Some(v) = act_value(&k.shift_slots[slot as usize]) {
-            shift.insert(slot.key(), v);
-        }
-    }
+    let shift = k.layer(&LayerSel { lang: None, shift: true }).map(layer_value).unwrap_or_default();
     if shift.is_empty() {
         t.remove("shift");
     } else {
         t["shift"] = Item::Value(Value::InlineTable(shift));
+    }
+    // Слои раскладок: lang.ru = { …, shift = { … } }.
+    let mut codes: Vec<&String> = k.layers.iter().filter_map(|(s, _)| s.lang.as_ref()).collect();
+    codes.sort();
+    codes.dedup();
+    let mut langs = Table::new();
+    langs.set_dotted(true);
+    for code in codes {
+        let base = LayerSel { lang: Some(code.clone()), shift: false };
+        let mut v = k.layer(&base).map(layer_value).unwrap_or_default();
+        let sh = k.layer(&LayerSel { shift: true, ..base }).map(layer_value).unwrap_or_default();
+        if !sh.is_empty() {
+            v.insert("shift", Value::InlineTable(sh));
+        }
+        if !v.is_empty() {
+            langs.insert(&code.to_lowercase(), Item::Value(Value::InlineTable(v)));
+        }
+    }
+    if langs.is_empty() {
+        t.remove("lang");
+    } else {
+        t["lang"] = Item::Table(langs);
     }
     for slot in Slot::ALL.into_iter().filter(|s| !s.is_slider()) {
         match act_value(k.slot(slot)) {
@@ -643,8 +799,15 @@ tap = ["text:вс", "space"]
     fn shift_layer_icons_and_copy_paste() {
         let mut d = PanelDoc::parse("t", PathBuf::new(), SRC).unwrap();
         let k = &mut d.panel.keys[0];
-        k.shift_label = Some("ВСЁ".into());
-        k.shift_slots[Slot::Tap as usize].steps = vec!["ctrl+shift+c".into()];
+        let shift = LayerSel { lang: None, shift: true };
+        *k.layer_label_mut(&shift) = Some("ВСЁ".into());
+        k.layer_slot_mut(&shift, Slot::Tap).steps = vec!["ctrl+shift+c".into()];
+        let ru = LayerSel { lang: Some("RU".into()), shift: false };
+        k.layer_slot_mut(&ru, Slot::NW).steps = vec!["text:ё".into()];
+        k.layer_slot_mut(&LayerSel { shift: true, ..ru.clone() }, Slot::NW).steps = vec!["text:Ё".into()];
+        // Пустой слой (только заглянули) в файл не попадает.
+        let _ = k.layer_label_mut(&LayerSel { lang: Some("UK".into()), shift: false });
+        k.prune_layers();
         k.slot_mut(Slot::S).steps = vec!["ctrl+c".into()];
         k.slot_mut(Slot::S).icon = Some("E8C8".into());
         k.icon = Some("icons/кот.png".into());
@@ -655,6 +818,10 @@ tap = ["text:вс", "space"]
             .unwrap_or_else(|e| panic!("{e}\n{text}"));
         let key = &def.keys[0];
         assert_eq!(key.shift.as_ref().unwrap().label.as_deref(), Some("ВСЁ"));
+        assert!(text.contains("lang.ru = { nw = \"text:ё\", shift = { nw = \"text:Ё\" } }"), "{text}");
+        assert_eq!(key.langs.len(), 1);
+        let nw = key.swipe_for(crate::gesture::Dir::NW, true, "RU").unwrap();
+        assert_eq!((nw.0.actions.clone(), nw.1), (vec![crate::action::Action::Text("Ё".into())], true));
         assert_eq!(key.icon, Some(crate::config::Icon::Image("icons/кот.png".into())));
         assert_eq!(key.icon_offset, [0.1, -0.2]);
         assert!(key.swipe(crate::gesture::Dir::S).unwrap().icon.is_some());
@@ -666,7 +833,13 @@ tap = ["text:вс", "space"]
         let added = d.paste_keys(&clip).unwrap();
         assert_eq!(added, vec![2]);
         assert_eq!(d.panel.keys[2].at, [0.5, 0.5]);
-        assert_eq!(d.panel.keys[2].shift_label.as_deref(), Some("ВСЁ"));
+        assert_eq!(d.panel.keys[2].layer_label(&LayerSel { lang: None, shift: true }).map(String::as_str), Some("ВСЁ"));
+        // Наследование: в RU с Shift на нажатии — общий слой Shift, на свайпе вверх — обычный.
+        let k = &d.panel.keys[2];
+        let ru_shift = LayerSel { lang: Some("RU".into()), shift: true };
+        assert_eq!(k.inherited(&ru_shift, Slot::Tap).map(|(a, l)| (a.steps.clone(), l.shift)), Some((vec!["ctrl+shift+c".into()], true)));
+        assert_eq!(k.inherited(&ru_shift, Slot::N).map(|(_, l)| l.is_base()), Some(true));
+        assert_eq!(k.face(&ru_shift).0.map(String::as_str), Some("ВСЁ"));
         assert!(d.paste_keys("просто текст").is_err());
     }
 }

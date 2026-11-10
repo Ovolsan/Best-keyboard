@@ -578,6 +578,7 @@ impl App {
 
     fn pointer_move(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
         let shift = self.shift_on();
+        let lang = self.labels.lang.clone();
         let s = &self.settings;
         let p = &mut self.panels[i];
         let unit = p.def.unit * p.k();
@@ -629,7 +630,7 @@ impl App {
                 let horizontal = matches!(exact, Dir::E | Dir::W);
                 let along = horizontal || matches!(exact, Dir::N | Dir::S);
                 let slides = along
-                    && def.swipe_for(exact, shift).is_none()
+                    && def.swipe_for(exact, shift, &lang).is_none()
                     && def.slider.as_ref().is_some_and(|sl| if horizontal { sl.horizontal() } else { sl.vertical() });
                 let (phase, dir) = match t.phase {
                     // Обведённый круг уже не отменяется: можно спокойно довести линию.
@@ -640,7 +641,7 @@ impl App {
                         t.slide = Some((horizontal, start));
                         (Phase::Sliding, None)
                     }
-                    _ if far && def.has_swipes_for(shift) => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe_for(d, shift).is_some())),
+                    _ if far && def.has_swipes_for(shift, &lang) => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe_for(d, shift, &lang).is_some())),
                     _ => (Phase::Pressed, None),
                 };
                 if phase != t.phase || dir != t.dir {
@@ -700,6 +701,7 @@ impl App {
 
     fn pointer_up(&mut self, i: usize, id: u32, flags: u32) {
         let shift = self.shift_on();
+        let lang = self.labels.lang.clone();
         let mut layer = false;
         let p = &mut self.panels[i];
         let Some(n) = p.touches.iter().position(|t| t.id == id) else { return };
@@ -723,16 +725,16 @@ impl App {
                     // Без свайпов кнопка ведёт себя как обычная: отпустил за её пределами — отмена.
                     let slack = p.def.gap * p.k();
                     let inside = p.key_rect(k).inset(-slack).contains((t.last.0 - p.pos.0) as f32, (t.last.1 - p.pos.1) as f32);
-                    if inside || def.has_swipes_for(shift) {
-                        let (tap, from_layer) = def.tap_for(shift);
+                    if inside || def.has_swipes_for(shift, &lang) {
+                        let (tap, from_layer) = def.tap_for(shift, &lang);
                         (todo, layer) = (tap.to_vec(), from_layer);
                     }
                 }
                 Phase::Swiping => {
-                    (todo, layer) = match t.dir.and_then(|d| def.swipe_for(d, shift)) {
+                    (todo, layer) = match t.dir.and_then(|d| def.swipe_for(d, shift, &lang)) {
                         Some((s, from_layer)) => (s.actions.clone(), from_layer),
                         None => {
-                            let (tap, from_layer) = def.tap_for(shift);
+                            let (tap, from_layer) = def.tap_for(shift, &lang);
                             (tap.to_vec(), from_layer)
                         }
                     };
@@ -1420,7 +1422,7 @@ impl App {
         let Some((player, _)) = &self.sound else { return };
         let p = &self.panels[i];
         let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1) else { return };
-        let (tap, _) = p.def.keys[k].tap_for(self.shift_on());
+        let (tap, _) = p.def.keys[k].tap_for(self.shift_on(), &self.labels.lang);
         let kind = match tap.first() {
             Some(Action::Keys(v)) if v.len() == 1 && keys::is_delete(v[0]) => sound::Kind::Delete,
             Some(Action::Keys(v)) if v.len() == 1 && keys::is_char_key(v[0]) => sound::Kind::Key,

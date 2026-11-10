@@ -280,7 +280,9 @@ pub struct KeyDef {
     /// Сдвиг значка от центра в долях кнопки: [вправо, вниз].
     pub icon_offset: [f32; 2],
     /// Что кнопка показывает и делает, пока включён Shift.
-    pub shift: Option<Box<ShiftLayer>>,
+    pub shift: Option<Box<Layer>>,
+    /// Свои слои для раскладок (язык "RU", "EN"…).
+    pub langs: Vec<LangLayer>,
 }
 
 /// Значок: символ шрифта значков Windows или своя картинка (путь от папки настроек).
@@ -297,33 +299,73 @@ pub struct Swipe {
     pub icon: Option<Icon>,
 }
 
-/// Слой Shift: заданное здесь заменяет обычное, пока включён Shift; остальное — как без Shift.
+/// Слой кнопки (Shift или раскладка): заданное здесь заменяет обычное, остальное — как без слоя.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct ShiftLayer {
+pub struct Layer {
     pub label: Option<String>,
     pub icon: Option<Icon>,
     pub tap: Vec<Action>,
     pub swipes: [Option<Swipe>; 8],
 }
 
+/// Слой одной раскладки: свой обычный слой и свой слой Shift.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LangLayer {
+    /// Язык раскладки заглавными: "RU", "EN", "UK".
+    pub lang: String,
+    pub base: Layer,
+    pub shift: Option<Layer>,
+}
+
+/// Как выглядит кнопка: подпись, значок и действие, из которого берётся автоподпись.
+pub struct Face<'a> {
+    pub label: Option<&'a str>,
+    pub icon: Option<&'a Icon>,
+    pub tap: &'a [Action],
+    /// Действие из слоя Shift — выполняется с отпущенным Shift.
+    pub shifted: bool,
+}
+
 impl KeyDef {
+    /// Слои, которые действуют сейчас, от самого частного: раскладка+Shift, Shift, раскладка.
+    /// Второе значение — слой Shift (его действия выполняются с отпущенным Shift).
+    /// Обычный слой кнопки в список не входит: он последний запасной.
+    fn layers(&self, shift: bool, lang: &str) -> impl Iterator<Item = (&Layer, bool)> {
+        let own = self.langs.iter().find(|l| l.lang.eq_ignore_ascii_case(lang));
+        let lang_shift = own.and_then(|l| l.shift.as_ref()).filter(|_| shift).map(|l| (l, true));
+        let common_shift = self.shift.as_deref().filter(|_| shift).map(|l| (l, true));
+        lang_shift.into_iter().chain(common_shift).chain(own.map(|l| (&l.base, false)))
+    }
+
     pub fn swipe(&self, d: Dir) -> Option<&Swipe> {
         self.swipes[d as usize].as_ref()
     }
 
-    /// Свайп с учётом Shift: из слоя Shift, если он там задан. Второе значение — взят ли он из слоя.
-    pub fn swipe_for(&self, d: Dir, shift: bool) -> Option<(&Swipe, bool)> {
-        if shift && let Some(s) = self.shift.as_ref().and_then(|l| l.swipes[d as usize].as_ref()) {
-            return Some((s, true));
-        }
-        self.swipe(d).map(|s| (s, false))
+    /// Свайп с учётом Shift и раскладки. Второе значение — взят ли он из слоя Shift.
+    pub fn swipe_for(&self, d: Dir, shift: bool, lang: &str) -> Option<(&Swipe, bool)> {
+        self.layers(shift, lang)
+            .find_map(|(l, sh)| l.swipes[d as usize].as_ref().map(|s| (s, sh)))
+            .or_else(|| self.swipe(d).map(|s| (s, false)))
     }
 
-    /// Нажатие с учётом Shift. Второе значение — взято ли оно из слоя Shift.
-    pub fn tap_for(&self, shift: bool) -> (&[Action], bool) {
-        match self.shift.as_ref() {
-            Some(l) if shift && !l.tap.is_empty() => (&l.tap, true),
-            _ => (&self.tap, false),
+    /// Нажатие с учётом Shift и раскладки. Второе значение — взято ли оно из слоя Shift.
+    pub fn tap_for(&self, shift: bool, lang: &str) -> (&[Action], bool) {
+        self.layers(shift, lang)
+            .find(|(l, _)| !l.tap.is_empty())
+            .map(|(l, sh)| (l.tap.as_slice(), sh))
+            .unwrap_or((&self.tap, false))
+    }
+
+    /// Вид кнопки — из самого частного слоя, где задана подпись, значок или нажатие.
+    pub fn face_for(&self, shift: bool, lang: &str) -> Face<'_> {
+        let found = self.layers(shift, lang).find(|(l, _)| l.label.is_some() || l.icon.is_some() || !l.tap.is_empty());
+        match found {
+            Some((l, sh)) if !l.tap.is_empty() => Face { label: l.label.as_deref(), icon: l.icon.as_ref(), tap: &l.tap, shifted: sh },
+            Some((l, _)) => {
+                let (tap, shifted) = self.tap_for(shift, lang);
+                Face { label: l.label.as_deref(), icon: l.icon.as_ref(), tap, shifted }
+            }
+            None => Face { label: self.label.as_deref(), icon: self.icon.as_ref(), tap: &self.tap, shifted: false },
         }
     }
 
@@ -331,8 +373,8 @@ impl KeyDef {
         self.swipes.iter().any(Option::is_some)
     }
 
-    pub fn has_swipes_for(&self, shift: bool) -> bool {
-        self.has_swipes() || (shift && self.shift.as_ref().is_some_and(|l| l.swipes.iter().any(Option::is_some)))
+    pub fn has_swipes_for(&self, shift: bool, lang: &str) -> bool {
+        self.has_swipes() || self.layers(shift, lang).any(|(l, _)| l.swipes.iter().any(Option::is_some))
     }
 
     /// Что сделать на круговой жест; `None` — у клавиши нет кругового жеста.
@@ -418,12 +460,31 @@ struct KeyFile {
     icon: Option<String>,
     icon_size: Option<f32>,
     icon_offset: Option<[f32; 2]>,
-    shift: Option<ShiftFile>,
+    shift: Option<LayerFile>,
+    /// Слои раскладок: `lang.ru = { nw = "text:ё", shift = { … } }`.
+    lang: Option<std::collections::BTreeMap<String, LangFile>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShiftFile {
+struct LangFile {
+    label: Option<String>,
+    icon: Option<String>,
+    tap: Option<ActionFile>,
+    n: Option<ActionFile>,
+    ne: Option<ActionFile>,
+    e: Option<ActionFile>,
+    se: Option<ActionFile>,
+    s: Option<ActionFile>,
+    sw: Option<ActionFile>,
+    w: Option<ActionFile>,
+    nw: Option<ActionFile>,
+    shift: Option<LayerFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerFile {
     label: Option<String>,
     icon: Option<String>,
     tap: Option<ActionFile>,
@@ -552,6 +613,21 @@ fn parse_swipes(src: [Option<ActionFile>; 8], at: &dyn Fn(&str, String) -> Strin
     Ok(swipes)
 }
 
+/// Слой из файла; `name` — как он называется в сообщениях об ошибках (`shift`, `lang.ru`).
+fn parse_layer(s: LayerFile, name: &str, at: &dyn Fn(&str, String) -> String) -> Result<Layer, String> {
+    let at_layer = |what: &str, e: String| at(&format!("{name}.{what}"), e);
+    let tap = match s.tap {
+        Some(a) => parse_steps(a.into_parts().0).map_err(|e| at_layer("tap", e))?,
+        None => Vec::new(),
+    };
+    Ok(Layer {
+        label: s.label,
+        icon: icon_of(s.icon.as_ref()).map_err(|e| at_layer("icon", e))?,
+        tap,
+        swipes: parse_swipes([s.n, s.ne, s.e, s.se, s.s, s.sw, s.w, s.nw], &at_layer)?,
+    })
+}
+
 fn parse_steps(steps: Steps) -> Result<Vec<Action>, String> {
     let list = match steps {
         Steps::One(s) => vec![s],
@@ -573,22 +649,14 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             None => Vec::new(),
         };
         let swipes = parse_swipes([k.n, k.ne, k.e, k.se, k.s, k.sw, k.w, k.nw], &at)?;
-        let shift = match k.shift {
-            Some(s) => {
-                let at_shift = |what: &str, e: String| at(&format!("shift.{what}"), e);
-                let tap = match s.tap {
-                    Some(a) => parse_steps(a.into_parts().0).map_err(|e| at_shift("tap", e))?,
-                    None => Vec::new(),
-                };
-                Some(Box::new(ShiftLayer {
-                    label: s.label,
-                    icon: icon_of(s.icon.as_ref()).map_err(|e| at_shift("icon", e))?,
-                    tap,
-                    swipes: parse_swipes([s.n, s.ne, s.e, s.se, s.s, s.sw, s.w, s.nw], &at_shift)?,
-                }))
-            }
-            None => None,
-        };
+        let shift = k.shift.map(|s| parse_layer(s, "shift", &at)).transpose()?.map(Box::new);
+        let mut langs = Vec::new();
+        for (code, l) in k.lang.unwrap_or_default() {
+            let name = format!("lang.{code}");
+            let shift = l.shift.map(|s| parse_layer(s, &format!("{name}.shift"), &at)).transpose()?;
+            let base = LayerFile { label: l.label, icon: l.icon, tap: l.tap, n: l.n, ne: l.ne, e: l.e, se: l.se, s: l.s, sw: l.sw, w: l.w, nw: l.nw };
+            langs.push(LangLayer { lang: code.trim().to_uppercase(), base: parse_layer(base, &name, &at)?, shift });
+        }
         let opt = |what: &str, a: Option<ActionFile>| -> Result<Option<Vec<Action>>, String> {
             a.map(|a| parse_steps(a.into_parts().0).map_err(|e| at(what, e))).transpose()
         };
@@ -634,6 +702,7 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
             icon_size: k.icon_size.map(|v| v.clamp(0.05, 2.0)),
             icon_offset: k.icon_offset.unwrap_or_default(),
             shift,
+            langs,
         });
     }
     Ok(PanelDef {
@@ -857,17 +926,47 @@ mod tests {
         "#;
         let def = convert_panel("t", toml::from_str(text).unwrap()).unwrap();
         let k = &def.keys[0];
-        assert!(!k.tap_for(false).1);
-        assert_eq!(k.tap_for(true), (&[Action::Text("ж".into())][..], true));
+        assert!(!k.tap_for(false, "EN").1);
+        assert_eq!(k.tap_for(true, "EN"), (&[Action::Text("ж".into())][..], true));
         // Свайп вниз есть только в слое Shift, вверх — только в обычном.
-        assert!(k.swipe_for(Dir::S, false).is_none());
-        assert_eq!(k.swipe_for(Dir::S, true).map(|(s, l)| (s.icon.clone(), l)), Some((Some(Icon::Glyph('\u{E8C8}')), true)));
-        assert_eq!(k.swipe_for(Dir::N, true).map(|(_, l)| l), Some(false));
+        assert!(k.swipe_for(Dir::S, false, "EN").is_none());
+        assert_eq!(k.swipe_for(Dir::S, true, "EN").map(|(s, l)| (s.icon.clone(), l)), Some((Some(Icon::Glyph('\u{E8C8}')), true)));
+        assert_eq!(k.swipe_for(Dir::N, true, "EN").map(|(_, l)| l), Some(false));
         assert_eq!(k.icon, Some(Icon::Image("icons/кот.png".into())));
         assert_eq!(parse_icon("file:a b.png"), Some(Icon::Image("a b.png".into())));
         assert_eq!(parse_icon("E765"), Some(Icon::Glyph('\u{E765}')));
         let bad = "[[key]]\nat = [0, 0]\nicon = \"не значок\"\n";
         assert!(convert_panel("t", toml::from_str(bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn language_layers() {
+        let text = r#"
+            [[key]]
+            at = [0, 0]
+            tap = "q"
+            nw = "`"
+            shift = { nw = "text:~" }
+            lang.ru = { label = "Й", nw = "text:ё", shift = { nw = "text:Ё" } }
+            lang.uk = { tap = "text:ї" }
+        "#;
+        let def = convert_panel("t", toml::from_str(text).unwrap()).unwrap();
+        let k = &def.keys[0];
+        assert_eq!(k.langs.len(), 2);
+        let nw = |shift, lang| k.swipe_for(Dir::NW, shift, lang).map(|(s, l)| (s.actions.clone(), l));
+        let text = |s: &str| vec![Action::Text(s.into())];
+        // Своя раскладка важнее общего, слой Shift раскладки — важнее всего.
+        assert_eq!(nw(false, "RU"), Some((text("ё"), false)));
+        assert_eq!(nw(true, "RU"), Some((text("Ё"), true)));
+        assert_eq!(nw(true, "EN"), Some((text("~"), true)));
+        assert_eq!(nw(false, "EN").map(|(_, l)| l), Some(false));
+        // В украинской раскладке свайпа нет — берётся общий; Shift без своего слоя — общий слой Shift.
+        assert_eq!(nw(true, "UK"), Some((text("~"), true)));
+        assert_eq!(k.tap_for(false, "UK").0, text("ї").as_slice());
+        assert_eq!(k.face_for(false, "RU").label, Some("Й"));
+        assert_eq!(k.face_for(false, "EN").label, None);
+        // В слое раскладки нет своего нажатия — подпись своя, нажатие общее.
+        assert_eq!(k.face_for(true, "RU").label, Some("Й"));
     }
 
     #[test]

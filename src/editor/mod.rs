@@ -7,16 +7,23 @@ mod doc;
 use crate::config::{self, Color, Icon, Settings};
 use crate::action::{self, Action, Lang};
 use crate::{autostart, import, keys, sound, winutil};
-use doc::{Act, EdKey, EdPanel, PLACES, PanelDoc, Slot};
+use doc::{Act, EdKey, EdPanel, LayerSel, PLACES, PanelDoc, Slot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
+
+thread_local! {
+    /// Раскладка, в которой редактор показывает символы клавиш: выбранного языка слоя (общий слой — английская).
+    static PREVIEW: Cell<isize> = const { Cell::new(0) };
+}
 
 /// Мелкий шаг сдвига: стрелки и перетаскивание с Alt.
 const FINE_STEP: f32 = 0.05;
@@ -134,12 +141,12 @@ enum Tab {
     Sets,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum IconTarget {
-    /// Значок кнопки (обычный или в слое Shift); при нескольких выделенных — у всех.
-    Key { shift: bool },
+    /// Значок кнопки в слое; при нескольких выделенных — у всех.
+    Key(LayerSel),
     /// Значок свайпа в углу.
-    Slot { shift: bool, slot: Slot },
+    Slot(LayerSel, Slot),
 }
 
 enum Drag {
@@ -179,6 +186,10 @@ struct Editor {
     icon_target: IconTarget,
     /// Правка слоя Shift кнопки вместо обычного.
     shift_layer: bool,
+    /// Правка слоя своей раскладки (язык "RU") вместо общего.
+    layer_lang: Option<String>,
+    /// Раскладки Windows: язык и HKL.
+    layouts: Vec<(String, isize)>,
     /// Загруженные картинки-значки для холста.
     textures: HashMap<String, Option<egui::TextureHandle>>,
     icon_filter: String,
@@ -216,8 +227,10 @@ impl Editor {
             warnings: Vec::new(),
             recording: None,
             icon_picker: false,
-            icon_target: IconTarget::Key { shift: false },
+            icon_target: IconTarget::Key(LayerSel::default()),
             shift_layer: false,
+            layer_lang: None,
+            layouts: installed_layouts(),
             textures: HashMap::new(),
             icon_filter: String::new(),
             glyphs,
@@ -425,6 +438,7 @@ impl Drop for Editor {
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        PREVIEW.set(self.preview_layout());
         self.shortcuts(&ctx);
 
         egui::Panel::top("tabs").show(ui, |ui| {
@@ -712,9 +726,20 @@ impl Editor {
         });
     }
 
+    /// Слой, который сейчас правится и показывается на холсте.
+    fn layer_sel(&self) -> LayerSel {
+        LayerSel { lang: self.layer_lang.clone(), shift: self.shift_layer }
+    }
+
+    /// Раскладка для символов клавиш: выбранного языка, для общего слоя — английская (или первая).
+    fn preview_layout(&self) -> isize {
+        let want = self.layer_lang.as_deref().unwrap_or("EN");
+        self.layouts.iter().find(|(l, _)| l == want).or(self.layouts.first()).map(|(_, h)| *h).unwrap_or(0)
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let theme = self.settings.values.theme.clone();
-        let shift_layer = self.shift_layer;
+        let sel = self.layer_sel();
         let grid = self.grid;
         let Some(d) = self.doc.as_mut() else { return };
         // Копия для рисования и попадания: сами кнопки меняются ниже, по ходу перетаскивания.
@@ -778,12 +803,10 @@ impl Editor {
                 painter.rect_filled(r, CornerRadius::same(radius), color32(fill));
             }
             let text = color32(theme.text);
-            // В режиме «Слой Shift» холст показывает то, что кнопка покажет при включённом Shift.
-            let shift = shift_layer;
-            let label = if shift { k.shift_label.clone().or_else(|| k.label.clone()) } else { k.label.clone() };
-            let icon = if shift { k.shift_icon.clone().or_else(|| k.icon.clone()) } else { k.icon.clone() };
-            let tap = if shift && !k.layer_slot(true, Slot::Tap).is_empty() { k.layer_slot(true, Slot::Tap) } else { k.slot(Slot::Tap) };
-            let main = label.clone().unwrap_or_else(|| short(&tap.steps));
+            // Холст показывает кнопку так, как она будет выглядеть в выбранном слое (Shift, раскладка).
+            let (label, icon, tap) = k.face(&sel);
+            let (label, icon) = (label.cloned(), icon.cloned());
+            let main = label.clone().unwrap_or_else(|| tap.map(|(a, from)| act_text(a, held_shift(&sel, &from))).unwrap_or_default());
             if let Some(icon) = icon.as_deref() {
                 let side = r.width().min(r.height());
                 let size = k.icon_size.map(|s| s * side).unwrap_or(cell * 0.42);
@@ -798,10 +821,7 @@ impl Editor {
             }
             let hint = color32(theme.hint);
             for slot in [Slot::N, Slot::NE, Slot::E, Slot::SE, Slot::S, Slot::SW, Slot::W, Slot::NW] {
-                let a = if shift && !k.layer_slot(true, slot).is_empty() { k.layer_slot(true, slot) } else { k.slot(slot) };
-                if a.is_empty() {
-                    continue;
-                }
+                let Some((a, from)) = k.effective(&sel, slot) else { continue };
                 let (anchor, pos) = slot_anchor(slot, r.shrink(3.0));
                 if let Some(icon) = a.icon.as_deref() {
                     let size = cell * 0.24;
@@ -809,8 +829,7 @@ impl Editor {
                     draw_icon_egui(&painter, &mut self.textures, ui.ctx(), &self.dir, icon, center, size, hint);
                     continue;
                 }
-                let t = a.label.clone().unwrap_or_else(|| short(&a.steps));
-                painter.text(pos, anchor, t, FontId::proportional(cell * 0.2), hint);
+                painter.text(pos, anchor, act_text(a, held_shift(&sel, &from)), FontId::proportional(cell * 0.2), hint);
             }
             if self.selected.contains(&i) {
                 let gold = Color32::from_rgb(255, 200, 60);
@@ -1035,14 +1054,37 @@ impl Editor {
             _ => {}
         }
         let k = &mut d.panel.keys[i];
-        ui.horizontal(|ui| {
+        // Раскладки: установленные в Windows и те, для которых у кнопки уже есть слой (•).
+        let mut langs: Vec<String> = self.layouts.iter().map(|(l, _)| l.clone()).collect();
+        for (s, _) in &k.layers {
+            if let Some(l) = &s.lang
+                && !langs.contains(l)
+            {
+                langs.push(l.clone());
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label("Слой:");
+            let shift_mark = if k.layers.iter().any(|(s, _)| s.shift) { "С Shift •" } else { "С Shift" };
             ui.selectable_value(&mut self.shift_layer, false, "Обычный");
-            ui.selectable_value(&mut self.shift_layer, true, "С Shift");
+            ui.selectable_value(&mut self.shift_layer, true, shift_mark);
+            ui.separator();
+            ui.label("Раскладка:");
+            ui.selectable_value(&mut self.layer_lang, None, "любая").on_hover_text("Общий слой — для всех раскладок");
+            for l in &langs {
+                let own = k.layers.iter().any(|(s, _)| s.lang.as_ref() == Some(l));
+                let text = if own { format!("{l} •") } else { l.clone() };
+                ui.selectable_value(&mut self.layer_lang, Some(l.clone()), text)
+                    .on_hover_text(format!("Что кнопка показывает и делает только в раскладке {l} (• — уже задано)"));
+            }
         });
-        let shift = self.shift_layer;
-        if shift {
-            ui.weak("Что кнопка показывает и делает, пока включён Shift. Пустое — как в обычном слое.");
+        let sel = LayerSel { lang: self.layer_lang.clone(), shift: self.shift_layer };
+        if !sel.is_base() {
+            ui.weak(match (&sel.lang, sel.shift) {
+                (None, _) => "Что кнопка показывает и делает, пока включён Shift. Пустое — как в обычном слое, с нажатым Shift.".to_string(),
+                (Some(l), false) => format!("Только в раскладке {l}. Пустое — как в общем слое."),
+                (Some(l), true) => format!("В раскладке {l} с Shift. Пустое — из общего слоя Shift, затем из слоя {l}, затем из обычного."),
+            });
             if !(self.slot == Slot::Tap || self.slot.is_swipe()) {
                 self.slot = Slot::Tap;
             }
@@ -1050,28 +1092,26 @@ impl Editor {
         let mut pick_icon = false;
         egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Подпись");
-            let hint = match (shift, &k.label) {
-                (true, Some(l)) => format!("как без Shift: {l}"),
-                (true, None) => "как без Shift".to_string(),
-                _ => "из действия".to_string(),
-            };
-            let target = if shift { &mut k.shift_label } else { &mut k.label };
-            let mut label = target.clone().unwrap_or_default();
+            let hint = if sel.is_base() { "из действия".to_string() } else { format!("сейчас: {}", face_text(k, &sel)) };
+            let mut label = k.layer_label(&sel).cloned().unwrap_or_default();
+            let before = label.clone();
             ui.add(egui::TextEdit::singleline(&mut label).hint_text(hint).desired_width(180.0));
-            *target = (!label.is_empty()).then_some(label);
+            if label != before {
+                *k.layer_label_mut(&sel) = (!label.is_empty()).then_some(label);
+            }
             ui.end_row();
             ui.label("Значок");
             ui.horizontal(|ui| {
-                let icon = if shift { &mut k.shift_icon } else { &mut k.icon };
+                let icon = k.layer_icon(&sel).cloned();
                 if ui.button(icon_button_text(icon.as_deref())).clicked() {
                     pick_icon = true;
                 }
                 if icon.is_some() && ui.small_button("✕").on_hover_text("Убрать значок").clicked() {
-                    *icon = None;
+                    *k.layer_icon_mut(&sel) = None;
                 }
             });
             ui.end_row();
-            if k.icon.is_some() || k.shift_icon.is_some() {
+            if k.icon.is_some() || k.layers.iter().any(|(_, l)| l.icon.is_some()) {
                 ui.label("Размер значка");
                 ui.horizontal(|ui| {
                     let mut own = k.icon_size.is_some();
@@ -1097,7 +1137,7 @@ impl Editor {
                 });
                 ui.end_row();
             }
-            if shift {
+            if !sel.is_base() {
                 return;
             }
             ui.label("Место (столбец, строка)");
@@ -1130,44 +1170,49 @@ impl Editor {
             });
             ui.end_row();
         });
+        k.prune_layers();
         if pick_icon {
-            self.icon_target = IconTarget::Key { shift };
+            self.icon_target = IconTarget::Key(sel.clone());
             self.icon_picker = true;
         }
-        if !shift {
+        if sel.is_base() {
             ui.checkbox(&mut k.repeat, "Повторять, пока кнопку держат (вместо долгого нажатия)");
         }
 
         ui.add_space(8.0);
-        ui.heading(if shift { "Действия с Shift" } else { "Действия" });
+        ui.heading(if sel.is_base() { "Действия".to_string() } else { format!("Действия: {}", sel.title()) });
         ui.weak("Центр — нажатие, по краям — свайпы в эту сторону.");
         let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
         egui::Grid::new("slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, k.layer_slot(shift, slot), shift.then(|| k.slot(slot)), slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    let inherited = k.inherited(&sel, slot).filter(|_| !sel.is_base()).map(|(a, from)| act_text(a, held_shift(&sel, &from)));
+                    slot_button(ui, k.layer_slot(&sel, slot), inherited, slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
-        if shift {
+        if !sel.is_base() {
             ui.separator();
             let slot = self.slot;
-            ui.strong(format!("{} (с Shift)", slot.title()));
-            let normal = k.slot(slot).clone();
-            if k.layer_slot(true, slot).is_empty() && !normal.is_empty() {
+            ui.strong(format!("{} ({})", slot.title(), sel.title()));
+            let inherited = k.inherited(&sel, slot).map(|(a, from)| (a.clone(), from));
+            if let Some((a, from)) = inherited.filter(|_| k.layer_slot(&sel, slot).is_empty()) {
+                let held = held_shift(&sel, &from);
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak(format!("Сейчас: «{}» с нажатым Shift. Впишите своё, чтобы заменить.", short(&normal.steps)));
-                    if ui.small_button("Взять обычное для правки").on_hover_text("Скопировать обычное действие сюда, с Shift — как оно работает сейчас").clicked() {
-                        let steps = normal.steps.iter().map(|s| with_shift(s)).collect();
-                        *k.layer_slot_mut(true, slot) = Act { steps, ..normal.clone() };
+                    let how = if held { " с нажатым Shift" } else { "" };
+                    ui.weak(format!("Сейчас: «{}» — из слоя «{}»{how}. Впишите своё, чтобы заменить.", act_text(&a, held), from.title()));
+                    if ui.small_button("Взять для правки").on_hover_text("Скопировать действие сюда — так, как оно работает сейчас").clicked() {
+                        let steps = if held { a.steps.iter().map(|s| with_shift(s)).collect() } else { a.steps.clone() };
+                        *k.layer_slot_mut(&sel, slot) = Act { steps, ..a.clone() };
                     }
                 });
             }
             let mut want_icon = false;
-            action_editor(ui, k.layer_slot_mut(true, slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+            action_editor(ui, k.layer_slot_mut(&sel, slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+            k.prune_layers();
             if want_icon {
-                self.icon_target = IconTarget::Slot { shift: true, slot };
+                self.icon_target = IconTarget::Slot(sel, slot);
                 self.icon_picker = true;
             }
             return;
@@ -1210,7 +1255,7 @@ impl Editor {
         let mut want_icon = false;
         action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
         if want_icon {
-            self.icon_target = IconTarget::Slot { shift: false, slot };
+            self.icon_target = IconTarget::Slot(LayerSel::default(), slot);
             self.icon_picker = true;
         }
     }
@@ -1302,7 +1347,7 @@ impl Editor {
             ui.label("Значок");
             ui.horizontal(|ui| {
                 if ui.button("задать всем…").clicked() {
-                    self.icon_target = IconTarget::Key { shift: false };
+                    self.icon_target = IconTarget::Key(LayerSel::default());
                     self.icon_picker = true;
                 }
                 if ui.button("убрать").clicked() {
@@ -1367,7 +1412,7 @@ impl Editor {
         let mut want_icon = false;
         action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
         if want_icon {
-            self.icon_target = IconTarget::Slot { shift: false, slot };
+            self.icon_target = IconTarget::Slot(LayerSel::default(), slot);
             self.icon_picker = true;
         }
         // Пустая строка-заготовка в редакторе действия — не изменение: иначе стёрлись бы чужие действия.
@@ -1415,10 +1460,11 @@ impl Editor {
             .filter_map(|l| l.split_once(' '))
             .filter_map(|(c, n)| Some((u32::from_str_radix(c, 16).ok()?, n)))
             .collect();
-        let title = match self.icon_target {
-            IconTarget::Key { shift: false } => "Значок кнопки".to_string(),
-            IconTarget::Key { shift: true } => "Значок кнопки при Shift".to_string(),
-            IconTarget::Slot { slot, shift } => format!("Значок: {}{}", slot.title(), if shift { " (Shift)" } else { "" }),
+        let title = match &self.icon_target {
+            IconTarget::Key(l) if l.is_base() => "Значок кнопки".to_string(),
+            IconTarget::Key(l) => format!("Значок кнопки ({})", l.title()),
+            IconTarget::Slot(l, slot) if l.is_base() => format!("Значок: {}", slot.title()),
+            IconTarget::Slot(l, slot) => format!("Значок: {} ({})", slot.title(), l.title()),
         };
         egui::Window::new(title).id(egui::Id::unique("icon_window")).open(&mut open).default_width(560.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1502,10 +1548,9 @@ impl Editor {
             if let Some(d) = self.doc.as_mut() {
                 for &i in &self.selected {
                     let Some(k) = d.panel.keys.get_mut(i) else { continue };
-                    match self.icon_target {
-                        IconTarget::Key { shift: false } => k.icon = Some(icon.clone()),
-                        IconTarget::Key { shift: true } => k.shift_icon = Some(icon.clone()),
-                        IconTarget::Slot { shift, slot } => k.layer_slot_mut(shift, slot).icon = Some(icon.clone()),
+                    match &self.icon_target {
+                        IconTarget::Key(l) => *k.layer_icon_mut(l) = Some(icon.clone()),
+                        IconTarget::Slot(l, slot) => k.layer_slot_mut(l, *slot).icon = Some(icon.clone()),
                     }
                 }
             }
@@ -1541,8 +1586,8 @@ impl Editor {
 }
 
 /// Кнопка места действия в сетке 3×3: подпись — само действие.
-/// `inherited` — для слоя Shift: что сработает на этом месте, если своё не задано (обычное действие с Shift).
-fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<&Act>, slot: Slot, current: &mut Slot, size: Vec2) {
+/// `inherited` — для слоёв Shift и раскладок: что сработает на этом месте, если своё не задано.
+fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<String>, slot: Slot, current: &mut Slot, size: Vec2) {
     let arrow = match slot {
         Slot::Tap => "●",
         Slot::Long => "⏱",
@@ -1554,9 +1599,9 @@ fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<&Act>, slot: Slot, 
         Slot::SlideDown => "▾",
         _ => "",
     };
-    let inherited = inherited.filter(|i| a.is_empty() && !i.is_empty());
-    let body = match inherited {
-        Some(i) => format!("⇧ {}", i.label.clone().unwrap_or_else(|| short(&i.steps))),
+    let inherited = inherited.filter(|_| a.is_empty());
+    let body = match &inherited {
+        Some(i) => i.clone(),
         None if a.is_empty() => "—".to_string(),
         None => a.label.clone().unwrap_or_else(|| short(&a.steps)),
     };
@@ -1569,7 +1614,7 @@ fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<&Act>, slot: Slot, 
         rich = rich.italics();
     }
     let hover = match inherited {
-        Some(_) => format!("{}: своего действия для Shift нет — сработает обычное, с нажатым Shift", slot.title()),
+        Some(_) => format!("{}: своего действия в этом слое нет — сработает это, из другого слоя", slot.title()),
         None => slot.title().to_string(),
     };
     let b = egui::Button::new(rich).selected(*current == slot).min_size(size);
@@ -1685,6 +1730,11 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
             }
         });
     }
+    // Пустое поле для ввода — только на экране: в модели пустое действие остаётся пустым,
+    // иначе простой просмотр кнопки считался бы правкой.
+    if a.steps.len() == 1 && a.steps[0].is_empty() {
+        a.steps.clear();
+    }
     ui.add_space(4.0);
     ui.collapsing("Что можно написать", |ui| {
         ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
@@ -1774,6 +1824,54 @@ fn with_shift(step: &str) -> String {
     }
 }
 
+/// Унаследованное слоем Shift из слоя без Shift выполняется с нажатым Shift.
+fn held_shift(sel: &LayerSel, from: &LayerSel) -> bool {
+    sel.shift && !from.shift
+}
+
+/// Подпись действия для холста и кнопок мест; `held` — сработает с нажатым Shift.
+fn act_text(a: &Act, held: bool) -> String {
+    if let Some(l) = a.label.as_ref().filter(|l| !l.is_empty()) {
+        return l.clone();
+    }
+    if held {
+        short(&a.steps.iter().map(|s| with_shift(s)).collect::<Vec<_>>())
+    } else {
+        short(&a.steps)
+    }
+}
+
+/// Что сейчас написано на кнопке в слое: своя подпись или подпись по действию.
+fn face_text(k: &EdKey, sel: &LayerSel) -> String {
+    let (label, _, tap) = k.face(sel);
+    label.cloned().unwrap_or_else(|| tap.map(|(a, from)| act_text(a, held_shift(sel, &from))).unwrap_or_default())
+}
+
+/// Раскладки Windows: язык ("RU") и HKL, по одной на язык.
+fn installed_layouts() -> Vec<(String, isize)> {
+    let mut list = [HKL::default(); 32];
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize;
+    let mut out: Vec<(String, isize)> = Vec::new();
+    for h in &list[..n] {
+        let name = keys::lang_name(*h);
+        if !out.iter().any(|(l, _)| *l == name) {
+            out.push((name, h.0 as isize));
+        }
+    }
+    out
+}
+
+/// Символ клавиши в раскладке предпросмотра (с Shift или без); `None` — служебная клавиша или раскладки нет.
+fn preview_char(vk: u16, shift: bool) -> Option<String> {
+    let h = PREVIEW.get();
+    if h == 0 || !keys::is_char_key(vk) || keys::name_label(vk).is_some() {
+        return None;
+    }
+    let labels = keys::Labels { hkl: HKL(h as *mut _), shift, caps: false, lang: String::new() };
+    // Как на панели: без Shift — строчная, с Shift — заглавная или знак.
+    Some(labels.key(vk))
+}
+
 fn short(steps: &[String]) -> String {
     let Some(first) = steps.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else { return String::new() };
     let s = pretty(first);
@@ -1789,9 +1887,16 @@ fn pretty(step: &str) -> String {
     };
     let combo = |vks: &[u16]| -> String {
         if let [vk] = vks {
-            return one(*vk);
+            return preview_char(*vk, false).unwrap_or_else(|| one(*vk));
         }
         let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
+        // Shift+2 — это «@» (в раскладке предпросмотра).
+        if mods.iter().all(|&m| keys::is_shift(m))
+            && let [vk] = rest.as_slice()
+            && let Some(c) = preview_char(*vk, true)
+        {
+            return c;
+        }
         let prefix: String = mods.iter().map(|&m| keys::short_modifier(m)).collect();
         format!("{prefix}{}", rest.iter().map(|&k| one(k)).collect::<Vec<_>>().join("+"))
     };
