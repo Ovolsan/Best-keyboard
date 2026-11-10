@@ -346,12 +346,15 @@ impl Painter<'_> {
     /// Картинка из файла (путь от папки настроек), вписанная в прямоугольник с сохранением пропорций.
     /// SVG рисуется под нужный размер; одноцветный серый SVG-значок — цветом `tint`, как значки шрифта.
     pub fn image(&self, path: &str, r: Rect, tint: Color) {
+        // Картинка готовится ровно под размер на экране: иначе Direct2D сжимает её билинейно,
+        // и крупный PNG на маленькой кнопке выходит «лесенкой», как в низком разрешении.
+        let (bw, bh) = (r.w().round().max(1.0) as u32, r.h().round().max(1.0) as u32);
         let svg = crate::winutil::is_svg(path);
         let rgb = [tint.r, tint.g, tint.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let key = if svg { format!("{path}|{:.0}x{:.0}|{rgb:?}", r.w().ceil(), r.h().ceil()) } else { path.to_string() };
+        let key = if svg { format!("{path}|{bw}x{bh}|{rgb:?}") } else { format!("{path}|{bw}x{bh}") };
         let bmp = {
             let mut cache = self.images.borrow_mut();
-            cache.entry(key).or_insert_with(|| if svg { self.load_svg(path, r, rgb) } else { self.load_image(path) }).clone()
+            cache.entry(key).or_insert_with(|| if svg { self.load_svg(path, bw, bh, rgb) } else { self.load_image(path, bw, bh) }).clone()
         };
         let Some(bmp) = bmp else { return };
         unsafe {
@@ -360,16 +363,18 @@ impl Painter<'_> {
                 return;
             }
             let k = (r.w() / s.width).min(r.h() / s.height);
+            // Уже нужного размера — один к одному и по целым пикселям, без размытия.
+            let k = if (k - 1.0).abs() < 0.05 { 1.0 } else { k };
             let (w, h) = (s.width * k, s.height * k);
-            let (l, t) = (r.l + (r.w() - w) / 2.0, r.t + (r.h() - h) / 2.0);
+            let (l, t) = ((r.l + (r.w() - w) / 2.0).round(), (r.t + (r.h() - h) / 2.0).round());
             let dest = D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h };
             self.rt.DrawBitmap(&bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
     }
 
-    fn load_svg(&self, path: &str, r: Rect, tint: [u8; 3]) -> Option<ID2D1Bitmap> {
+    fn load_svg(&self, path: &str, bw: u32, bh: u32, tint: [u8; 3]) -> Option<ID2D1Bitmap> {
         let full = self.gfx.base.borrow().join(path);
-        let ((w, h, mut px), _) = crate::winutil::svg_rgba(&full, r.w().ceil().max(1.0), r.h().ceil().max(1.0), Some(tint))?;
+        let ((w, h, mut px), _) = crate::winutil::svg_rgba(&full, bw as f32, bh as f32, Some(tint))?;
         // Direct2D ждёт BGRA с премультипликацией.
         for p in px.as_chunks_mut::<4>().0 {
             let a = p[3] as u32;
@@ -386,11 +391,30 @@ impl Painter<'_> {
         unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * 4, &props).ok() }
     }
 
-    fn load_image(&self, path: &str) -> Option<ID2D1Bitmap> {
+    /// Картинка (PNG, JPG, ICO…), уменьшенная качественным фильтром Windows под `bw`×`bh` пикселей.
+    fn load_image(&self, path: &str, bw: u32, bh: u32) -> Option<ID2D1Bitmap> {
         let full = self.gfx.base.borrow().join(path);
         let wic = self.gfx.wic()?;
-        let (conv, _bytes) = crate::winutil::wic_decode(&wic, &full, &GUID_WICPixelFormat32bppPBGRA)?;
-        unsafe { self.rt.CreateBitmapFromWicBitmap(&conv, None).ok() }
+        let (frame, _bytes) = crate::winutil::wic_frame(&wic, &full, bw.max(bh))?;
+        unsafe {
+            let (mut sw, mut sh) = (0u32, 0u32);
+            frame.GetSize(&mut sw, &mut sh).ok()?;
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            // Сначала премультипликация — иначе по краям прозрачных мест при сжатии появится кайма.
+            let pre = wic.CreateFormatConverter().ok()?;
+            pre.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+            let k = (bw as f32 / sw as f32).min(bh as f32 / sh as f32);
+            let (tw, th) = (((sw as f32 * k).round() as u32).max(1), ((sh as f32 * k).round() as u32).max(1));
+            if (tw, th) == (sw, sh) {
+                return self.rt.CreateBitmapFromWicBitmap(&pre, None).ok();
+            }
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            let mode = if tw < sw { WICBitmapInterpolationModeFant } else { WICBitmapInterpolationModeHighQualityCubic };
+            scaler.Initialize(&pre, tw, th, mode).ok()?;
+            self.rt.CreateBitmapFromWicBitmap(&scaler, None).ok()
+        }
     }
 
     pub fn ellipse(&self, r: Rect, c: Color) {

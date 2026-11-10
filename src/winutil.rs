@@ -119,21 +119,52 @@ pub fn clipboard_text() -> Option<String> {
     }
 }
 
-/// Декодирует картинку в нужный формат пикселей. Файл читается в память целиком, чтобы
-/// не держать его открытым: картинку-значок можно заменить или удалить, пока программа работает.
-/// Возвращает и буфер с файлом — он должен жить, пока используется результат.
-pub fn wic_decode(
+/// Кадр картинки из файла. Файл читается в память целиком, чтобы не держать его открытым:
+/// картинку-значок можно заменить или удалить, пока программа работает. В ICO несколько размеров —
+/// берётся наименьший не меньше `want` пикселей (иначе самый большой), а не первый (часто 16×16).
+/// Возвращает и буфер с файлом — он должен жить, пока используется кадр.
+pub fn wic_frame(
     wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
     path: &std::path::Path,
-    format: &windows::core::GUID,
-) -> Option<(windows::Win32::Graphics::Imaging::IWICFormatConverter, Vec<u8>)> {
+    want: u32,
+) -> Option<(windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode, Vec<u8>)> {
     use windows::Win32::Graphics::Imaging::*;
     let bytes = std::fs::read(path).ok()?;
     unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(&bytes).ok()?;
         let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
+        let count = decoder.GetFrameCount().unwrap_or(1).clamp(1, 64);
+        let mut best: Option<(IWICBitmapFrameDecode, u32)> = None;
+        for i in 0..count {
+            let Ok(frame) = decoder.GetFrame(i) else { continue };
+            let (mut w, mut h) = (0u32, 0u32);
+            if frame.GetSize(&mut w, &mut h).is_err() {
+                continue;
+            }
+            let side = w.max(h);
+            let better = match &best {
+                None => true,
+                Some((_, b)) if *b >= want => side >= want && side < *b,
+                Some((_, b)) => side > *b,
+            };
+            if better {
+                best = Some((frame, side));
+            }
+        }
+        best.map(|(f, _)| (f, bytes))
+    }
+}
+
+/// Декодирует картинку (самый крупный кадр) в нужный формат пикселей; буфер с файлом — как у `wic_frame`.
+pub fn wic_decode(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    path: &std::path::Path,
+    format: &windows::core::GUID,
+) -> Option<(windows::Win32::Graphics::Imaging::IWICFormatConverter, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let (frame, bytes) = wic_frame(wic, path, u32::MAX)?;
+    unsafe {
         let conv = wic.CreateFormatConverter().ok()?;
         conv.Initialize(&frame, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
         Some((conv, bytes))

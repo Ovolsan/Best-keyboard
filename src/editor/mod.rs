@@ -2102,12 +2102,14 @@ fn draw_icon_egui(
                 .or_insert_with(|| {
                     // Одноцветный SVG — белым, а цвет даёт оттенок при рисовании (как у значков шрифта).
                     let ((w, h, px), tinted) = if winutil::is_svg(&path) {
-                        winutil::svg_rgba(&dir.join(&path), 160.0, 160.0, Some([255, 255, 255]))?
+                        winutil::svg_rgba(&dir.join(&path), 256.0, 256.0, Some([255, 255, 255]))?
                     } else {
                         (winutil::load_rgba(&dir.join(&path))?, false)
                     };
                     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
-                    Some((ctx.load_texture(path.clone(), img, egui::TextureOptions::LINEAR), tinted))
+                    // С mip-уровнями: крупная картинка на маленькой кнопке сжимается без «лесенки».
+                    let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+                    Some((ctx.load_texture(path.clone(), img, opts), tinted))
                 })
                 .clone();
             let Some((tex, tinted)) = tex else {
