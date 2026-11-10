@@ -1050,9 +1050,14 @@ impl Editor {
         let mut pick_icon = false;
         egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Подпись");
+            let hint = match (shift, &k.label) {
+                (true, Some(l)) => format!("как без Shift: {l}"),
+                (true, None) => "как без Shift".to_string(),
+                _ => "из действия".to_string(),
+            };
             let target = if shift { &mut k.shift_label } else { &mut k.label };
             let mut label = target.clone().unwrap_or_default();
-            ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(180.0));
+            ui.add(egui::TextEdit::singleline(&mut label).hint_text(hint).desired_width(180.0));
             *target = (!label.is_empty()).then_some(label);
             ui.end_row();
             ui.label("Значок");
@@ -1140,7 +1145,7 @@ impl Editor {
         egui::Grid::new("slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, k.layer_slot(shift, slot), slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    slot_button(ui, k.layer_slot(shift, slot), shift.then(|| k.slot(slot)), slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
@@ -1149,6 +1154,16 @@ impl Editor {
             ui.separator();
             let slot = self.slot;
             ui.strong(format!("{} (с Shift)", slot.title()));
+            let normal = k.slot(slot).clone();
+            if k.layer_slot(true, slot).is_empty() && !normal.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("Сейчас: «{}» с нажатым Shift. Впишите своё, чтобы заменить.", short(&normal.steps)));
+                    if ui.small_button("Взять обычное для правки").on_hover_text("Скопировать обычное действие сюда, с Shift — как оно работает сейчас").clicked() {
+                        let steps = normal.steps.iter().map(|s| with_shift(s)).collect();
+                        *k.layer_slot_mut(true, slot) = Act { steps, ..normal.clone() };
+                    }
+                });
+            }
             let mut want_icon = false;
             action_editor(ui, k.layer_slot_mut(true, slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
             if want_icon {
@@ -1159,12 +1174,12 @@ impl Editor {
         }
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw] {
-                slot_button(ui, k.slot(slot), slot, &mut self.slot, Vec2::new(108.0, 28.0));
+                slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 28.0));
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, k.slot(slot), slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         if k.has_slider() {
@@ -1333,14 +1348,14 @@ impl Editor {
         egui::Grid::new("multi_slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, proto.slot(slot), slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw, Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, proto.slot(slot), slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         ui.separator();
@@ -1526,7 +1541,8 @@ impl Editor {
 }
 
 /// Кнопка места действия в сетке 3×3: подпись — само действие.
-fn slot_button(ui: &mut egui::Ui, a: &Act, slot: Slot, current: &mut Slot, size: Vec2) {
+/// `inherited` — для слоя Shift: что сработает на этом месте, если своё не задано (обычное действие с Shift).
+fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<&Act>, slot: Slot, current: &mut Slot, size: Vec2) {
     let arrow = match slot {
         Slot::Tap => "●",
         Slot::Long => "⏱",
@@ -1538,14 +1554,26 @@ fn slot_button(ui: &mut egui::Ui, a: &Act, slot: Slot, current: &mut Slot, size:
         Slot::SlideDown => "▾",
         _ => "",
     };
-    let body = if a.is_empty() { "—".to_string() } else { a.label.clone().unwrap_or_else(|| short(&a.steps)) };
+    let inherited = inherited.filter(|i| a.is_empty() && !i.is_empty());
+    let body = match inherited {
+        Some(i) => format!("⇧ {}", i.label.clone().unwrap_or_else(|| short(&i.steps))),
+        None if a.is_empty() => "—".to_string(),
+        None => a.label.clone().unwrap_or_else(|| short(&a.steps)),
+    };
     let text = if arrow.is_empty() { body } else { format!("{arrow} {body}") };
     let mut rich = RichText::new(text);
     if a.is_empty() {
         rich = rich.weak();
     }
+    if inherited.is_some() {
+        rich = rich.italics();
+    }
+    let hover = match inherited {
+        Some(_) => format!("{}: своего действия для Shift нет — сработает обычное, с нажатым Shift", slot.title()),
+        None => slot.title().to_string(),
+    };
     let b = egui::Button::new(rich).selected(*current == slot).min_size(size);
-    if ui.add(b).on_hover_text(slot.title()).clicked() {
+    if ui.add(b).on_hover_text(hover).clicked() {
         *current = slot;
     }
 }
@@ -1734,6 +1762,18 @@ const POPULAR_ICONS: &[(u32, &str)] = &[
 ];
 
 /// Короткая подпись действия для холста и кнопок — как на настоящей панели (буквы латиницей).
+/// Шаг, каким он сработал бы с нажатым Shift: действия слоя Shift выполняются с отпущенным Shift,
+/// поэтому к сочетаниям клавиш он дописывается явно (текст и команды остаются как есть).
+fn with_shift(step: &str) -> String {
+    let t = step.trim();
+    match action::parse(t) {
+        Ok(Action::Keys(vks)) if !t.to_lowercase().starts_with("vk:") && !vks.iter().any(|&v| matches!(v, 0x10 | 0xA0 | 0xA1)) => {
+            format!("shift+{t}")
+        }
+        _ => step.to_string(),
+    }
+}
+
 fn short(steps: &[String]) -> String {
     let Some(first) = steps.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else { return String::new() };
     let s = pretty(first);
@@ -2327,5 +2367,20 @@ impl SettingsDoc {
                 self.new_set.clear();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_added_to_key_combos_only() {
+        assert_eq!(with_shift("a"), "shift+a");
+        assert_eq!(with_shift("ctrl+left"), "shift+ctrl+left");
+        assert_eq!(with_shift("shift+tab"), "shift+tab");
+        assert_eq!(with_shift("text:привет"), "text:привет");
+        assert_eq!(with_shift("panel:numpad"), "panel:numpad");
+        assert!(action::parse(&with_shift("ctrl+a")).is_ok());
     }
 }
