@@ -1744,6 +1744,19 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
                 }
             }
         });
+        let picked = ui.menu_button("Символ ▾", symbol_picker);
+        if let Some(c) = picked.inner.flatten() {
+            // Один шаг — знак его заменяет; в цепочке — встаёт в пустой шаг или добавляется в конец.
+            let step = symbol_step(&c);
+            if a.steps.len() <= 1 {
+                a.steps = vec![step];
+            } else if let Some(s) = a.steps.iter_mut().rev().find(|s| s.trim().is_empty()) {
+                *s = step;
+            } else {
+                a.steps.push(step);
+            }
+        }
+        picked.response.on_hover_text("Вставить знак из таблицы — он напечатается одинаково в любой раскладке");
     });
     if labeled {
         ui.horizontal(|ui| {
@@ -1771,6 +1784,73 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
     ui.collapsing("Что можно написать", |ui| {
         ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания (символ зависит от раскладки)\ntext:вс  — напечатать текст как есть, в любой раскладке\n@, №, ~ — один знак не с клавиш: тоже текст\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
     });
+}
+
+/// Таблица частых знаков для действий: печатаются как текст, одинаково в любой раскладке.
+const SYMBOLS: &[(&str, &str)] = &[
+    ("Знаки", "@#№$€₽₴£¥¢%‰&*§¶©®™°±×÷≈≠≤≥∞√∑∆πµ¹²³½¼¾"),
+    ("Кавычки и тире", "«»„“”‘’‚‹›—–‑…·•¡¿"),
+    ("Скобки и прочее", "~`^|\\/_{}[]<>()!?:;'\""),
+    ("Стрелки", "←→↑↓↔↕⇐⇒⇑⇓⇔↩↪↺↻"),
+    ("Буквы", "ёЁїЇєЄіІґҐўЎßæœøåéèêçñüöä"),
+    ("Значки", "✓✔✗✘★☆♥♦♣♠♪☺☹☐☑☒⌘⌥⇧⌫⏎"),
+];
+
+/// Окошко выбора знака: таблица, любой знак или код U+…, таблица символов Windows.
+fn symbol_picker(ui: &mut egui::Ui) -> Option<String> {
+    let mut chosen = None;
+    ui.set_max_width(420.0);
+    for (title, chars) in SYMBOLS {
+        ui.weak(*title);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+            for c in chars.chars() {
+                let b = egui::Button::new(RichText::new(c.to_string()).size(17.0)).min_size(Vec2::new(28.0, 28.0));
+                if ui.add(b).on_hover_text(format!("U+{:04X}", c as u32)).clicked() {
+                    chosen = Some(c.to_string());
+                }
+            }
+        });
+    }
+    ui.separator();
+    let id = egui::Id::unique("symbol_picker_any");
+    let mut any: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label("Любой:");
+        ui.add(egui::TextEdit::singleline(&mut any).hint_text("знак или код U+2014").desired_width(130.0));
+        let parsed = parse_symbol(&any);
+        let text = format!("Вставить {}", parsed.as_deref().unwrap_or(""));
+        if ui.add_enabled(parsed.is_some(), egui::Button::new(text)).clicked() {
+            chosen = parsed;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, any));
+    if ui.button("Таблица символов Windows…").on_hover_text("Найдите знак, нажмите «Копировать» и вставьте его (Ctrl+V) в поле «Любой»").clicked() {
+        let _ = std::process::Command::new("charmap.exe").spawn();
+    }
+    if chosen.is_some() {
+        ui.close();
+    }
+    chosen
+}
+
+/// Знак из поля «Любой»: сам знак (или несколько) либо код `U+2014` / `0x2014`.
+fn parse_symbol(s: &str) -> Option<String> {
+    let t = s.trim();
+    let hex = t.strip_prefix("U+").or_else(|| t.strip_prefix("u+")).or_else(|| t.strip_prefix("0x"));
+    if let Some(h) = hex {
+        return u32::from_str_radix(h, 16).ok().and_then(char::from_u32).map(String::from);
+    }
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Шаг действия для знака: просто знак, если он и так текст («@»), иначе `text:` (у «[» или «1»
+/// есть своя клавиша, и без `text:` знак зависел бы от раскладки).
+fn symbol_step(c: &str) -> String {
+    match action::parse(c) {
+        Ok(Action::Text(t)) if t == c => c.to_string(),
+        _ => format!("text:{c}"),
+    }
 }
 
 const TEMPLATES: &[(&str, &str)] = &[
@@ -2541,6 +2621,24 @@ impl SettingsDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_become_text() {
+        assert_eq!(symbol_step("@"), "@");
+        assert_eq!(symbol_step("—"), "—");
+        assert_eq!(symbol_step("["), "text:[");
+        assert_eq!(symbol_step("1"), "text:1");
+        assert_eq!(symbol_step(":"), "text::");
+        assert_eq!(action::parse("text::"), Ok(Action::Text(":".into())));
+        assert_eq!(parse_symbol("U+2014").as_deref(), Some("—"));
+        assert_eq!(parse_symbol(" ё "), Some("ё".into()));
+        assert_eq!(parse_symbol("U+zz"), None);
+        // Каждый знак таблицы превращается в действие-текст с этим самым знаком.
+        for c in SYMBOLS.iter().flat_map(|(_, s)| s.chars()) {
+            let step = symbol_step(&c.to_string());
+            assert_eq!(action::parse(&step), Ok(Action::Text(c.to_string())), "{c}");
+        }
+    }
 
     #[test]
     fn shift_added_to_key_combos_only() {
