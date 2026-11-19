@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi as gdi;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
@@ -219,6 +220,8 @@ struct App {
     sound: Option<(sound::Player, SoundKey)>,
     /// Где тачпад оставил курсор в последний раз.
     pad_cursor: Option<(i32, i32)>,
+    /// Свой курсор тачпада (создаётся при первом касании тачпада).
+    pad_pointer: Option<PadPointer>,
 }
 
 type SoundKey = (u32, String, String, String);
@@ -270,6 +273,7 @@ impl App {
             caret: None,
             sound: None,
             pad_cursor: None,
+            pad_pointer: None,
         };
         app.caret = app.create_caret_icon().ok();
         app.update_sound();
@@ -960,6 +964,9 @@ impl App {
         if self.panels.iter().any(|p| p.pad.is_some()) {
             return;
         }
+        if let Some(pp) = self.pad_pointer.as_mut() {
+            pp.hide();
+        }
         let Some(target) = self.pad_cursor else { return };
         let now = input::cursor_pos();
         if now.is_some_and(|c| self.over_panels(c)) {
@@ -968,6 +975,18 @@ impl App {
             && let Some((x, y)) = now
         {
             input::mouse_move_to(x, y);
+        }
+    }
+
+    /// Пока палец на тачпаде, Windows прячет настоящий курсор (касание) — вместо него виден свой.
+    /// Если настоящий всё же виден (зажата кнопка, крутится колесо), своего не нужно.
+    fn pad_pointer_at(&mut self, pt: (i32, i32)) {
+        if self.pad_pointer.is_none() {
+            self.pad_pointer = PadPointer::create(self.hinst).ok();
+        }
+        let hidden = input::cursor_hidden();
+        if let Some(pp) = self.pad_pointer.as_mut() {
+            if hidden { pp.show_at(pt) } else { pp.hide() }
         }
     }
 
@@ -996,7 +1015,7 @@ impl App {
                 return false;
             }
             p.pad = Some(PadGesture::new(k, speed, start));
-            input::mouse_move_to(start.0, start.1);
+            input::cursor_to(start.0, start.1);
             unsafe { SetTimer(Some(p.hwnd), TIMER_TOUCH + id as usize, long_ms, None) };
         } else {
             // Ещё палец — жест двумя пальцами: удержание первого уже не зажмёт кнопку мыши.
@@ -1026,6 +1045,10 @@ impl App {
             g.fingers = g.fingers.max(n);
         }
         p.hover = None;
+        let pt = p.pad.as_ref().map(|g| g.point());
+        if let Some(pt) = pt {
+            self.pad_pointer_at(pt);
+        }
         self.render(i);
         true
     }
@@ -1040,51 +1063,46 @@ impl App {
         let (dx, dy) = ((x - t.last.0) as f32, (y - t.last.1) as f32);
         t.last = (x, y);
         let Some(g) = p.pad.as_mut() else { return };
-        if dx == 0.0 && dy == 0.0 {
-            // Палец стоит: курсор остаётся на своём месте и виден (касание его прячет).
-            let (cx, cy) = g.point();
-            input::mouse_move_to(cx, cy);
-            return;
-        }
-        g.travel += dx.hypot(dy);
-        if g.travel > slop {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_TOUCH + id as usize);
-            }
-        }
         let now = Instant::now();
-        if n >= 2 && !g.button {
-            // Прокрутка: каждый палец даёт свою долю общего сдвига. Содержимое едет за пальцами,
-            // как на сенсорном экране; щелчок колеса — на 0,4 клетки движения.
-            let k = 120.0 / (unit * 0.4).max(1.0);
-            g.wheel.0 -= dx / n as f32 * k;
-            g.wheel.1 += dy / n as f32 * k;
-            // Ось выбирается по первому заметному движению: прокрутка не уезжает вбок.
-            if g.axis.is_none() && g.wheel.0.abs() + g.wheel.1.abs() > 40.0 {
-                g.axis = Some(g.wheel.0.abs() > g.wheel.1.abs());
+        if dx != 0.0 || dy != 0.0 {
+            g.travel += dx.hypot(dy);
+            if g.travel > slop {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_TOUCH + id as usize);
+                }
             }
-            // Колесо крутит окно под курсором, поэтому курсор — на своё место, а не под пальцы.
-            let (cx, cy) = g.point();
-            input::mouse_move_to(cx, cy);
-            if let Some(horizontal) = g.axis {
-                let acc = if horizontal { &mut g.wheel.0 } else { &mut g.wheel.1 };
-                let units = (*acc / 20.0).trunc() * 20.0;
-                *acc -= units;
-                input::wheel(units as i32, horizontal);
+            if n >= 2 && !g.button {
+                // Прокрутка: каждый палец даёт свою долю общего сдвига. Содержимое едет за пальцами,
+                // как на сенсорном экране; щелчок колеса — на 0,4 клетки движения.
+                let k = 120.0 / (unit * 0.4).max(1.0);
+                g.wheel.0 -= dx / n as f32 * k;
+                g.wheel.1 += dy / n as f32 * k;
+                // Ось выбирается по первому заметному движению: прокрутка не уезжает вбок.
+                if g.axis.is_none() && g.wheel.0.abs() + g.wheel.1.abs() > 40.0 {
+                    g.axis = Some(g.wheel.0.abs() > g.wheel.1.abs());
+                }
+                // Колесо крутит окно под курсором, поэтому курсор — на своё место, а не под пальцы.
+                let (cx, cy) = g.point();
+                input::cursor_to(cx, cy);
+                if let Some(horizontal) = g.axis {
+                    let acc = if horizontal { &mut g.wheel.0 } else { &mut g.wheel.1 };
+                    let units = (*acc / 20.0).trunc() * 20.0;
+                    *acc -= units;
+                    input::wheel(units as i32, horizontal);
+                }
+            } else if g.fingers == 1 || g.button {
+                // Курсор: медленно — точно, быстро — далеко.
+                let dt = now.duration_since(g.last_move).as_secs_f32() * 1000.0;
+                let v = if dt > 100.0 { 0.0 } else { dx.hypot(dy) / dt.max(4.0) };
+                let gain = g.speed * (1.25 + 2.0 * v.min(2.5));
+                g.pos = input::clamp_to_desktop(g.pos.0 + dx * gain, g.pos.1 + dy * gain);
             }
-        } else if g.fingers == 1 || g.button {
-            // Курсор: медленно — точно, быстро — далеко.
-            let dt = now.duration_since(g.last_move).as_secs_f32() * 1000.0;
-            let v = if dt > 100.0 { 0.0 } else { dx.hypot(dy) / dt.max(4.0) };
-            let gain = g.speed * (1.25 + 2.0 * v.min(2.5));
-            g.pos = input::clamp_to_desktop(g.pos.0 + dx * gain, g.pos.1 + dy * gain);
-            let (cx, cy) = g.point();
-            input::mouse_move_to(cx, cy);
-        } else {
-            let (cx, cy) = g.point();
-            input::mouse_move_to(cx, cy);
+            g.last_move = now;
         }
-        g.last_move = now;
+        // Курсор — на своё место (и тогда, когда палец стоит: Windows могла его переставить).
+        let pt = g.point();
+        input::cursor_to(pt.0, pt.1);
+        self.pad_pointer_at(pt);
     }
 
     /// Подержали палец на месте — левая кнопка мыши зажата до отпускания (перетаскивание, выделение).
@@ -1098,7 +1116,7 @@ impl App {
         if g.fingers == 1 && !g.button && g.travel <= slop {
             g.button = true;
             let (cx, cy) = g.point();
-            input::mouse_move_to(cx, cy);
+            input::cursor_to(cx, cy);
             input::mouse_down(input::Button::Left);
             self.render(i);
         }
@@ -1116,9 +1134,14 @@ impl App {
             return;
         }
         let Some(g) = p.pad.take() else { return };
-        // Курсор — туда, куда его довели (и снова виден), щелчок — там же.
+        // Курсор — туда, куда его довели, и снова настоящий (мышиный ввод его показывает); щелчок — там же.
         let (cx, cy) = g.point();
+        // Сдвиг на точку и обратно: окно под курсором сразу ставит свою форму (иначе до движения — стрелка).
+        input::mouse_move_to(cx - 1, cy);
         input::mouse_move_to(cx, cy);
+        if let Some(pp) = self.pad_pointer.as_mut() {
+            pp.hide();
+        }
         self.pad_cursor = Some((cx, cy));
         unsafe { SetTimer(Some(self.main), TIMER_PAD, 120, None) };
         let mut clicked = g.button;
@@ -1889,6 +1912,134 @@ impl App {
         self.mods.clear();
         self.tray.remove();
     }
+}
+
+// --- Свой курсор тачпада -----------------------------------------------------------------------
+
+/// Стрелка курсора в прозрачном окне поверх всего. Пока палец на тачпаде, Windows прячет
+/// настоящий курсор, а если двигать его мышиным вводом — он мигает (на каждом кадре касания
+/// Windows ставит свою стрелку, а окно под курсором — свою форму). Поэтому настоящий двигается
+/// без показа, а виден этот; после отпускания пальца — снова настоящий.
+struct PadPointer {
+    hwnd: HWND,
+    hot: (i32, i32),
+    shown: bool,
+}
+
+impl PadPointer {
+    fn create(hinst: HINSTANCE) -> Result<PadPointer> {
+        unsafe {
+            let icon = user_arrow()?;
+            let mut ii = ICONINFO::default();
+            GetIconInfo(icon, &mut ii)?;
+            let mut bm = gdi::BITMAP::default();
+            let color = !ii.hbmColor.is_invalid();
+            let src = if color { ii.hbmColor } else { ii.hbmMask };
+            gdi::GetObjectW(src.into(), size_of::<gdi::BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
+            let (w, h) = (bm.bmWidth.max(1), if color { bm.bmHeight } else { bm.bmHeight / 2 }.max(1));
+            let hot = (ii.xHotspot as i32, ii.yHotspot as i32);
+            if color {
+                let _ = gdi::DeleteObject(ii.hbmColor.into());
+            }
+            let _ = gdi::DeleteObject(ii.hbmMask.into());
+
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let hwnd = CreateWindowExW(ex, PANEL_CLASS, w!("Best keyboard: курсор тачпада"), WS_POPUP, 0, 0, w, h, None, None, Some(hinst), None)?;
+
+            // Стрелка рисуется на чёрном и на белом: по разнице — прозрачность (так выходят и
+            // цветные курсоры с альфа-каналом, и старые чёрно-белые).
+            let screen = gdi::GetDC(None);
+            let draw = |white: bool| -> Option<(gdi::HDC, gdi::HBITMAP, gdi::HGDIOBJ, *mut u8)> {
+                let dc = gdi::CreateCompatibleDC(Some(screen));
+                let bmi = gdi::BITMAPINFO {
+                    bmiHeader: gdi::BITMAPINFOHEADER {
+                        biSize: size_of::<gdi::BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: gdi::BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let dib = gdi::CreateDIBSection(Some(dc), &bmi, gdi::DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+                let old = gdi::SelectObject(dc, dib.into());
+                std::ptr::write_bytes(bits as *mut u8, if white { 0xFF } else { 0 }, (w * h * 4) as usize);
+                let _ = DrawIconEx(dc, 0, 0, icon, 0, 0, 0, None, DI_NORMAL);
+                Some((dc, dib, old, bits as *mut u8))
+            };
+            let black = draw(false);
+            let white = draw(true);
+            if let (Some((bdc, _, _, bb)), Some((_, _, _, wb))) = (&black, &white) {
+                let n = (w * h) as usize;
+                let (bpx, wpx) = (std::slice::from_raw_parts_mut(*bb, n * 4), std::slice::from_raw_parts(*wb, n * 4));
+                for px in 0..n {
+                    let o = px * 4;
+                    let diff = (0..3).map(|c| wpx[o + c] as i32 - bpx[o + c] as i32).sum::<i32>() / 3;
+                    bpx[o + 3] = (255 - diff).clamp(0, 255) as u8;
+                }
+                let size = SIZE { cx: w, cy: h };
+                let from = POINT::default();
+                let blend = gdi::BLENDFUNCTION { BlendOp: gdi::AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: gdi::AC_SRC_ALPHA as u8 };
+                let _ = UpdateLayeredWindow(hwnd, Some(screen), None, Some(&size), Some(*bdc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
+            }
+            for (dc, dib, old, _) in [black, white].into_iter().flatten() {
+                gdi::SelectObject(dc, old);
+                let _ = gdi::DeleteObject(dib.into());
+                let _ = gdi::DeleteDC(dc);
+            }
+            gdi::ReleaseDC(None, screen);
+            let _ = DestroyCursor(HCURSOR(icon.0));
+            Ok(PadPointer { hwnd, hot, shown: false })
+        }
+    }
+
+    fn show_at(&mut self, (x, y): (i32, i32)) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x - self.hot.0, y - self.hot.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        self.shown = true;
+    }
+
+    fn hide(&mut self) {
+        if self.shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.shown = false;
+        }
+    }
+}
+
+/// Стрелка такой, какой её показывает Windows: файл схемы курсоров и «размер указателя»
+/// (CursorBaseSize) с учётом масштаба экрана. Удалить — DestroyCursor.
+unsafe fn user_arrow() -> Result<HICON> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let key = w!("Control Panel\\Cursors");
+    let mut base = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("CursorBaseSize"), RRF_RT_REG_DWORD, None, Some(&mut base as *mut u32 as *mut c_void), Some(&mut len)) };
+    let base = if ok.is_ok() && (16..=512).contains(&base) { base } else { 32 };
+    let size = (base * unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } / 96) as i32;
+    let mut buf = [0u16; 520];
+    let mut len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("Arrow"), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut len))
+    };
+    if ok.is_ok() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let path = String::from_utf16_lossy(&buf[..end]);
+        if !path.trim().is_empty()
+            && let Ok(h) = unsafe { LoadImageW(None, &HSTRING::from(path.trim()), IMAGE_CURSOR, size, size, LR_LOADFROMFILE) }
+        {
+            return Ok(HICON(h.0));
+        }
+    }
+    // Стандартная стрелка Windows (OCR_NORMAL) нужного размера.
+    let h = unsafe { LoadImageW(None, PCWSTR(32512usize as *const u16), IMAGE_CURSOR, size, size, LR_DEFAULTCOLOR)? };
+    Ok(HICON(h.0))
 }
 
 // --- Вспомогательное -----------------------------------------------------------------------------

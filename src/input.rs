@@ -151,6 +151,15 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
 }
 
+/// Переставить курсор без мышиного ввода: программы видят движение, но Windows не показывает
+/// курсор, спрятанный касанием (иначе на каждом кадре касания он мигает — то стрелка, то форма окна).
+pub fn cursor_to(x: i32, y: i32) {
+    let (vx, vy, vw, vh) = desktop();
+    unsafe {
+        let _ = SetCursorPos(x.clamp(vx, vx + vw - 1), y.clamp(vy, vy + vh - 1));
+    }
+}
+
 /// Курсор спрятан, потому что последним был ввод касанием (Windows прячет стрелку при касании).
 pub fn cursor_hidden() -> bool {
     let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
