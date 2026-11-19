@@ -102,7 +102,12 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("menu", None) => Action::Menu,
         ("move", None) => Action::Move,
         ("quit", None) => Action::Quit,
-        (_, None) => Action::Keys(combo(t)?),
+        (_, None) => match combo(t) {
+            Ok(vks) => Action::Keys(vks),
+            // Один знак, которого нет на клавишах («@», «№», «~»), печатается как текст — в любой раскладке.
+            Err(_) if t.trim().chars().count() == 1 => Action::Text(t.trim().to_string()),
+            Err(e) => return Err(e),
+        },
         (h, Some(_)) => return Err(format!("«{s}»: неизвестное действие «{h}:»")),
     };
     Ok(action)
@@ -158,6 +163,12 @@ mod tests {
         assert_eq!(parse("ctrl+c"), Ok(Action::Keys(vec![VK_LCONTROL.0, b'C' as u16])));
         assert_eq!(parse("ctrl+num+"), Ok(Action::Keys(vec![VK_LCONTROL.0, VK_ADD.0])));
         assert_eq!(parse("Enter"), Ok(Action::Keys(vec![VK_RETURN.0])));
+        // Знак не с клавиши — текст; знак с клавиши и русская буква — клавиша (зависят от раскладки).
+        assert_eq!(parse("@"), Ok(Action::Text("@".into())));
+        assert_eq!(parse("№"), Ok(Action::Text("№".into())));
+        assert_eq!(parse("["), Ok(Action::Keys(vec![VK_OEM_4.0])));
+        assert_eq!(parse("ё"), Ok(Action::Keys(vec![VK_OEM_3.0])));
+        assert!(parse("ctrl+@").is_err() && parse("неизвестно").is_err());
         assert_eq!(parse("vk:233"), Ok(Action::Keys(vec![233])));
         assert!(parse("ctrl+").is_err());
     }

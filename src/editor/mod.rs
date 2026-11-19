@@ -23,6 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
 thread_local! {
     /// Раскладка, в которой редактор показывает символы клавиш: выбранного языка слоя (общий слой — английская).
     static PREVIEW: Cell<isize> = const { Cell::new(0) };
+    /// Раскладки Windows (язык и HKL) — для подсказки «что эта клавиша печатает в каждой раскладке».
+    static LAYOUTS: std::cell::RefCell<Vec<(String, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Мелкий шаг сдвига: стрелки и перетаскивание с Alt.
@@ -240,6 +242,7 @@ impl Editor {
             confirm_delete: false,
             autostart: None,
         };
+        LAYOUTS.with_borrow_mut(|l| *l = ed.layouts.clone());
         ed.refresh_list();
         let first = opts.panel.or_else(|| ed.panel_list.first().map(|(id, _)| id.clone()));
         if let Some(id) = first {
@@ -1698,6 +1701,34 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
         a.steps.remove(n);
         *recording = None;
     }
+    // Клавиша печатает разное в разных раскладках (Shift+2: «@» и «"») — показать и предложить текст.
+    let mut make_text = None;
+    for (n, step) in a.steps.iter().enumerate() {
+        let (shifted, variants) = layout_variants(step);
+        // Буквы и так должны следовать раскладке; подсказка — для знаков на свайпах и с Shift.
+        if !(labeled || shifted) || variants.iter().all(|(_, c)| c.chars().all(char::is_alphabetic)) {
+            continue;
+        }
+        let mut distinct: Vec<&String> = variants.iter().map(|(_, c)| c).collect();
+        distinct.dedup();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() < 2 {
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let list: Vec<String> = variants.iter().map(|(l, c)| format!("{l} «{c}»")).collect();
+            ui.weak(format!("«{}» — это клавиша, символ зависит от раскладки: {}.", step.trim(), list.join(", ")));
+            for c in &distinct {
+                if ui.small_button(format!("Всегда «{c}»")).on_hover_text(format!("Заменить на text:{c} — этот символ в любой раскладке")).clicked() {
+                    make_text = Some((n, (*c).clone()));
+                }
+            }
+        });
+    }
+    if let Some((n, c)) = make_text {
+        a.steps[n] = format!("text:{c}");
+    }
     ui.horizontal(|ui| {
         if ui.button("+ шаг").on_hover_text("Цепочка: шаги выполняются по очереди").clicked() {
             a.steps.push(String::new());
@@ -1738,7 +1769,7 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
     }
     ui.add_space(4.0);
     ui.collapsing("Что можно написать", |ui| {
-        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания\ntext:вс  — напечатать текст как есть\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
+        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания (символ зависит от раскладки)\ntext:вс  — напечатать текст как есть, в любой раскладке\n@, №, ~ — один знак не с клавиш: тоже текст\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
     });
 }
 
@@ -1873,6 +1904,28 @@ fn preview_char(vk: u16, shift: bool) -> Option<String> {
     Some(labels.key(vk))
 }
 
+/// Что шаг-клавиша (или Shift+клавиша) печатает в каждой раскладке Windows и есть ли в нём Shift;
+/// пусто — не такой шаг.
+fn layout_variants(step: &str) -> (bool, Vec<(String, String)>) {
+    let Ok(Action::Keys(vks)) = action::parse(step) else { return (false, Vec::new()) };
+    let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
+    let [vk] = rest.as_slice() else { return (false, Vec::new()) };
+    if !mods.iter().all(|&m| keys::is_shift(m)) || !keys::is_char_key(*vk) || keys::name_label(*vk).is_some() {
+        return (false, Vec::new());
+    }
+    let shift = !mods.is_empty();
+    let variants = LAYOUTS.with_borrow(|layouts| {
+        layouts
+            .iter()
+            .map(|(lang, h)| {
+                let labels = keys::Labels { hkl: HKL(*h as *mut _), shift, caps: false, lang: String::new() };
+                (lang.clone(), labels.key(*vk))
+            })
+            .collect()
+    });
+    (shift, variants)
+}
+
 fn short(steps: &[String]) -> String {
     let Some(first) = steps.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else { return String::new() };
     let s = pretty(first);
@@ -1904,6 +1957,8 @@ fn pretty(step: &str) -> String {
     match action::parse(step) {
         Ok(Action::Keys(v) | Action::Hold(v) | Action::Press(v) | Action::Release(v)) => combo(&v),
         Ok(Action::Sticky(vk) | Action::Toggle(vk)) => one(vk),
+        // Один знак — как на панели, без кавычек; слово — в кавычках, чтобы было видно, что это текст.
+        Ok(Action::Text(t)) if t.trim().chars().count() == 1 => t.trim().to_string(),
         Ok(Action::Text(t)) => format!("«{}»", t.trim()),
         Ok(Action::Language(Lang::Next)) => "Язык▸".into(),
         Ok(Action::Language(Lang::Prev)) => "◂Язык".into(),
