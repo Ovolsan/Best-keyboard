@@ -375,10 +375,97 @@ impl App {
     }
 
     fn set_visible(&mut self, i: usize, visible: bool) {
+        // Панель и её клавиатуры для раскладок показываются и прячутся вместе.
+        let members = self.lang_family(i).unwrap_or_else(|| vec![i]);
         // Показали или спрятали вручную — автопоказ по программе этой панелью больше не управляет.
-        self.auto_shown.remove(&self.panels[i].id);
-        if visible { self.show(i) } else { self.hide(i) }
+        for &j in &members {
+            let id = self.panels[j].id.clone();
+            self.auto_shown.remove(&id);
+        }
+        if visible {
+            self.show(i);
+            self.sync_lang_panels();
+        } else {
+            for j in members {
+                if j == i || self.panels[j].visible {
+                    self.hide(j);
+                }
+            }
+        }
         self.save();
+    }
+
+    // --- Клавиатуры для раскладок -------------------------------------------------------------
+
+    /// Панель и её клавиатуры для раскладок (`lang_panels`), основная — первой.
+    /// `None` — у панели таких нет и она сама ничья не клавиатура.
+    fn lang_family(&self, i: usize) -> Option<Vec<usize>> {
+        let id = &self.panels[i].id;
+        let main = if self.panels[i].def.lang_panels.is_empty() {
+            self.panels.iter().position(|p| p.def.lang_panels.values().any(|v| v == id))?
+        } else {
+            i
+        };
+        let mut members = vec![main];
+        for v in self.panels[main].def.lang_panels.values() {
+            if let Some(j) = self.find(v)
+                && !members.contains(&j)
+            {
+                members.push(j);
+            }
+        }
+        Some(members)
+    }
+
+    /// Видна ли панель или одна из клавиатур её группы.
+    fn shown_in_family(&self, i: usize) -> bool {
+        match self.lang_family(i) {
+            Some(members) => members.iter().any(|&j| self.panels[j].visible),
+            None => self.panels[i].visible,
+        }
+    }
+
+    /// В каждой группе с клавиатурами для раскладок показывает клавиатуру текущего языка —
+    /// на месте той, что была видна (по нижнему левому углу), остальные прячет.
+    fn sync_lang_panels(&mut self) {
+        let lang = self.labels.lang.clone();
+        let mut changed = false;
+        for main in 0..self.panels.len() {
+            if self.panels[main].def.lang_panels.is_empty() {
+                continue;
+            }
+            let Some(members) = self.lang_family(main) else { continue };
+            let Some(&shown) = members.iter().find(|&&j| self.panels[j].visible) else { continue };
+            let target = self.panels[main].def.panel_for_lang(&lang).and_then(|id| self.find(id)).unwrap_or(main);
+            if self.panels[target].visible && members.iter().all(|&j| j == target || !self.panels[j].visible) {
+                continue;
+            }
+            // Автопоказ по программе переходит к той клавиатуре, что теперь на экране.
+            let ids: Vec<String> = members.iter().map(|&j| self.panels[j].id.clone()).collect();
+            if ids.iter().any(|id| self.auto_shown.contains(id)) {
+                for id in &ids {
+                    self.auto_shown.remove(id);
+                }
+                self.auto_shown.insert(self.panels[target].id.clone());
+            }
+            if !self.panels[target].visible {
+                let (x, y) = self.panels[shown].pos;
+                let from_h = self.panels[shown].size().1;
+                let to_h = self.panels[target].size().1;
+                self.panels[target].pos = (x, y + from_h - to_h);
+                move_window(&self.panels[target]);
+                self.show(target);
+            }
+            for &j in &members {
+                if j != target && self.panels[j].visible {
+                    self.hide(j);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.save();
+        }
     }
 
     fn remember(&mut self, i: usize) {
@@ -418,6 +505,7 @@ impl App {
                 self.show(i);
             }
         }
+        self.sync_lang_panels();
         self.save();
         self.render_all();
     }
@@ -1105,7 +1193,7 @@ impl App {
                 let _ = std::process::Command::new("cmd").arg("/C").raw_arg(cmd).creation_flags(CREATE_NO_WINDOW).spawn();
             }
             Action::PanelToggle(id) => match self.find(id) {
-                Some(i) => self.set_visible(i, !self.panels[i].visible),
+                Some(i) => self.set_visible(i, !self.shown_in_family(i)),
                 None => self.unknown_panel(id),
             },
             Action::PanelShow(id) => match self.find(id) {
@@ -1279,6 +1367,8 @@ impl App {
         if dirty {
             self.render_all();
         }
+        // Сменился язык — на экран клавиатура этой раскладки.
+        self.sync_lang_panels();
         self.check_foreground();
         self.check_caret();
     }
@@ -1484,17 +1574,24 @@ impl App {
             }
             let id = p.id.clone();
             if p.def.matches_app(&exe) {
-                if !p.visible {
+                if !self.shown_in_family(i) {
                     self.auto_shown.insert(id);
                     self.show(i);
                     changed = true;
                 }
-            } else if self.auto_shown.remove(&id) && p.visible {
-                self.hide(i);
-                changed = true;
+            } else {
+                // Прячется та клавиатура группы, что сейчас на экране.
+                for j in self.lang_family(i).unwrap_or_else(|| vec![i]) {
+                    let jid = self.panels[j].id.clone();
+                    if self.auto_shown.remove(&jid) && self.panels[j].visible {
+                        self.hide(j);
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
+            self.sync_lang_panels();
             self.save();
             self.render_all();
         }
@@ -1770,7 +1867,7 @@ impl App {
             },
             c if c >= CMD_PANEL && c - CMD_PANEL < self.panels.len() => {
                 let i = c - CMD_PANEL;
-                self.set_visible(i, !self.panels[i].visible);
+                self.set_visible(i, !self.shown_in_family(i));
                 self.render_all();
             }
             _ => {}

@@ -3,6 +3,7 @@
 //! Файл правится через toml_edit: комментарии, порядок и незнакомые поля сохраняются,
 //! меняются только поля, которые редактор знает.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -296,6 +297,47 @@ impl EdKey {
         (None, None, None)
     }
 
+    /// Кнопка такой, как она работает в раскладке `lang`, но без слоёв раскладок — для
+    /// отдельной клавиатуры этого языка. Слой Shift остаётся (своё из «раскладка+Shift» поверх общего).
+    pub fn flattened_for(&self, lang: &str) -> EdKey {
+        let own = LayerSel { lang: Some(lang.to_string()), shift: false };
+        let own_shift = LayerSel { lang: Some(lang.to_string()), shift: true };
+        let shift = LayerSel { lang: None, shift: true };
+        let mut k = self.clone();
+        k.layers.clear();
+        for s in LAYER_SLOTS {
+            if let Some((a, _)) = self.effective(&own, s) {
+                *k.slot_mut(s) = a.clone();
+            }
+        }
+        if let Some(l) = self.layer(&own) {
+            if l.label.is_some() {
+                k.label = l.label.clone();
+            }
+            if l.icon.is_some() {
+                k.icon = l.icon.clone();
+            }
+        }
+        let mut sh = self.layer(&shift).cloned().unwrap_or_default();
+        if let Some(l) = self.layer(&own_shift) {
+            for s in LAYER_SLOTS {
+                if !l.slots[s as usize].is_empty() {
+                    sh.slots[s as usize] = l.slots[s as usize].clone();
+                }
+            }
+            if l.label.is_some() {
+                sh.label = l.label.clone();
+            }
+            if l.icon.is_some() {
+                sh.icon = l.icon.clone();
+            }
+        }
+        if !sh.is_empty() {
+            k.layers.push((shift, sh));
+        }
+        k
+    }
+
     pub fn has_slider(&self) -> bool {
         Slot::ALL.iter().any(|s| s.is_slider() && !self.slot(*s).is_empty())
     }
@@ -314,6 +356,10 @@ pub struct EdPanel {
     pub place: String,
     pub swipe_distance: Option<f32>,
     pub apps: Vec<String>,
+    /// Своя панель для раскладки: язык заглавными → id панели.
+    pub lang_panels: BTreeMap<String, String>,
+    /// Эта панель — клавиатура для раскладки (язык заглавными).
+    pub lang: Option<String>,
     pub keys: Vec<EdKey>,
 }
 
@@ -468,6 +514,12 @@ impl PanelDoc {
                 .and_then(Item::as_array)
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
+            lang_panels: doc
+                .get("lang_panels")
+                .and_then(Item::as_table_like)
+                .map(|t| t.iter().filter_map(|(l, v)| Some((l.trim().to_uppercase(), v.as_str()?.to_string()))).collect())
+                .unwrap_or_default(),
+            lang: s(doc.get("lang")).map(|l| l.trim().to_uppercase()),
             keys,
         };
         Ok(PanelDoc { id: id.to_string(), path, doc, panel })
@@ -570,6 +622,16 @@ impl PanelDoc {
         set_bool(d, "visible", p.visible, false);
         set_str(d, "place", Some(&p.place), Some("center"));
         set_num(d, "swipe_distance", p.swipe_distance, None);
+        set_str(d, "lang", p.lang.as_deref().map(str::to_lowercase).as_deref(), None);
+        if p.lang_panels.is_empty() {
+            d.remove("lang_panels");
+        } else {
+            let mut t = InlineTable::new();
+            for (l, id) in &p.lang_panels {
+                t.insert(l.to_lowercase(), Value::from(id.as_str()));
+            }
+            d["lang_panels"] = Item::Value(Value::InlineTable(t));
+        }
         if p.apps.is_empty() {
             d.remove("apps");
         } else {
@@ -867,5 +929,26 @@ tap = ["text:вс", "space"]
         assert_eq!(back.panel.keys[i].touchpad, Some(2.0));
         let def = crate::config::parse_panel("t", &text).unwrap();
         assert_eq!(def.keys[1].touchpad, Some(2.0));
+    }
+
+    #[test]
+    fn keyboard_for_language() {
+        let text = "[[key]]\nat = [0, 0]\ntap = \"j\"\nsw = \"shift+[\"\nse = \"shift+]\"\nlang.ru = { nw = \"text:ё\", shift = { nw = \"text:Ё\" } }\n";
+        let mut d = PanelDoc::parse("mini", PathBuf::from("mini.toml"), text).unwrap();
+        // Копия для RU: то, что работает в RU, без слоёв раскладок.
+        let k = d.panel.keys[0].flattened_for("RU");
+        assert_eq!(k.slot(Slot::NW).steps, vec!["text:ё".to_string()]);
+        assert_eq!(k.slot(Slot::SW).steps, vec!["shift+[".to_string()]);
+        assert!(k.layers.iter().all(|(s, _)| s.lang.is_none()));
+        let sh = LayerSel { lang: None, shift: true };
+        assert_eq!(k.layer_slot(&sh, Slot::NW).steps, vec!["text:Ё".to_string()]);
+        // Привязка клавиатур к раскладкам пишется в файл и читается обратно.
+        d.panel.lang_panels.insert("RU".into(), "mini ru".into());
+        let out = d.render();
+        assert!(out.contains("lang_panels = { ru = \"mini ru\" }"), "{out}");
+        let def = crate::config::parse_panel("mini", &out).unwrap();
+        assert_eq!(def.panel_for_lang("RU"), Some("mini ru"));
+        let back = PanelDoc::parse("mini", PathBuf::from("mini.toml"), &out).unwrap();
+        assert_eq!(back.panel.lang_panels.get("RU").map(String::as_str), Some("mini ru"));
     }
 }

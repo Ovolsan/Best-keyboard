@@ -203,6 +203,11 @@ pub struct PanelDef {
     pub swipe_distance: Option<f32>,
     /// Показывать панель, пока активна одна из этих программ (`krita.exe`, `*photoshop*`).
     pub apps: Vec<String>,
+    /// Своя панель для раскладки: язык заглавными ("RU") → id панели. Включили этот язык —
+    /// на месте этой панели показывается та.
+    pub lang_panels: BTreeMap<String, String>,
+    /// Эта панель — клавиатура для раскладки (язык заглавными): по ней редактор показывает символы.
+    pub lang: Option<String>,
     pub keys: Vec<KeyDef>,
 }
 
@@ -211,6 +216,11 @@ impl PanelDef {
     pub fn matches_app(&self, exe: &str) -> bool {
         let exe = exe.to_lowercase();
         self.apps.iter().any(|p| wildcard(&p.to_lowercase(), &exe))
+    }
+
+    /// Какую панель показывать вместо этой в раскладке `lang`; `None` — эту же.
+    pub fn panel_for_lang(&self, lang: &str) -> Option<&str> {
+        self.lang_panels.get(&lang.trim().to_uppercase()).map(String::as_str)
     }
 }
 
@@ -428,6 +438,10 @@ struct PanelFile {
     swipe_distance: Option<f32>,
     #[serde(default)]
     apps: Vec<String>,
+    /// `lang_panels = { ru = "keyboard ru" }`.
+    #[serde(default)]
+    lang_panels: BTreeMap<String, String>,
+    lang: Option<String>,
     #[serde(default, rename = "key")]
     keys: Vec<KeyFile>,
 }
@@ -723,6 +737,8 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         place: f.place,
         swipe_distance: f.swipe_distance.map(|v| v.clamp(0.05, 3.0)),
         apps: f.apps,
+        lang_panels: f.lang_panels.into_iter().map(|(l, id)| (l.trim().to_uppercase(), id)).collect(),
+        lang: f.lang.map(|l| l.trim().to_uppercase()),
         keys,
     })
 }
@@ -1034,5 +1050,22 @@ mod tests {
         let def = convert_panel("t", toml::from_str(text).unwrap()).unwrap();
         assert_eq!(def.keys[0].touchpad, Some(1.0));
         assert_eq!(def.keys[1].touchpad, Some(2.5));
+    }
+
+    #[test]
+    fn panels_for_languages() {
+        let text = r#"
+            lang_panels = { ru = "mini ru", Uk = "mini uk" }
+
+            [[key]]
+            at = [0, 0]
+            tap = "q"
+        "#;
+        let def = convert_panel("mini", toml::from_str(text).unwrap()).unwrap();
+        assert_eq!(def.panel_for_lang("RU"), Some("mini ru"));
+        assert_eq!(def.panel_for_lang("uk"), Some("mini uk"));
+        assert_eq!(def.panel_for_lang("EN"), None);
+        let ru = convert_panel("mini ru", toml::from_str("lang = \"ru\"\n").unwrap()).unwrap();
+        assert_eq!(ru.lang.as_deref(), Some("RU"));
     }
 }

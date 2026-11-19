@@ -317,6 +317,44 @@ impl Editor {
         }
     }
 
+    /// Клавиатура для раскладки `lang`: копия этой панели такой, как она работает в этой раскладке,
+    /// но без слоёв раскладок. Привязывается к этой панели.
+    fn create_lang_panel(&mut self, lang: &str) {
+        let dir = self.panels_dir();
+        let Some(d) = self.doc.as_mut() else { return };
+        let text = d.render();
+        let suffix = lang.to_lowercase();
+        let new_id = (1..)
+            .map(|n| if n == 1 { format!("{} {suffix}", d.id) } else { format!("{} {suffix}-{n}", d.id) })
+            .find(|id| !dir.join(format!("{id}.toml")).exists())
+            .unwrap_or_default();
+        let path = dir.join(format!("{new_id}.toml"));
+        let mut copy = match PanelDoc::parse(&new_id, path.clone(), &text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                return;
+            }
+        };
+        let name = format!("{} {lang}", d.panel.name);
+        copy.panel.name = name.clone();
+        copy.panel.lang = Some(lang.to_string());
+        copy.panel.lang_panels.clear();
+        copy.panel.apps.clear();
+        copy.panel.visible = false;
+        for k in &mut copy.panel.keys {
+            *k = k.flattened_for(lang);
+        }
+        let out = copy.render();
+        if let Err(e) = config::parse_panel(&new_id, &out).map(|_| ()).and_then(|_| std::fs::write(&path, &out).map_err(|e| e.to_string())) {
+            self.error = Some(format!("Не создана: {e}"));
+            return;
+        }
+        d.panel.lang_panels.insert(lang.to_string(), new_id);
+        self.refresh_list();
+        self.status = format!("Создана «{name}» — нажмите «Открыть» и правьте её как обычную панель");
+    }
+
     fn import(&mut self) {
         let Some(path) = open_file_dialog("Импорт раскладки", "Раскладки TabletFriend и Comfort Keys", "*.yaml;*.yml;*.txt") else { return };
         match import::from_file(&path) {
@@ -742,7 +780,9 @@ impl Editor {
 
     /// Раскладка для символов клавиш: выбранного языка, для общего слоя — английская (или первая).
     fn preview_layout(&self) -> isize {
-        let want = self.layer_lang.as_deref().unwrap_or("EN");
+        // Клавиатура для раскладки показывает символы своего языка.
+        let own = self.doc.as_ref().and_then(|d| d.panel.lang.as_deref());
+        let want = self.layer_lang.as_deref().or(own).unwrap_or("EN");
         self.layouts.iter().find(|(l, _)| l == want).or(self.layouts.first()).map(|(_, h)| *h).unwrap_or(0)
     }
 
@@ -946,7 +986,12 @@ impl Editor {
     }
 
     fn panel_props(&mut self, ui: &mut egui::Ui) {
+        let layouts: Vec<String> = self.layouts.iter().map(|(l, _)| l.clone()).collect();
+        let list = self.panel_list.clone();
+        let mut create_for: Option<String> = None;
+        let mut open_id: Option<String> = None;
         let Some(d) = self.doc.as_mut() else { return };
+        let this_id = d.id.clone();
         let p = &mut d.panel;
         ui.heading("Панель");
         ui.weak(format!("Файл: panels\\{}.toml. Выберите кнопку на холсте, чтобы настроить её.", d.id));
@@ -990,6 +1035,58 @@ impl Editor {
         if !own {
             p.swipe_distance = None;
         }
+
+        ui.add_space(10.0);
+        ui.heading("Клавиатуры для раскладок");
+        if let Some(l) = &p.lang {
+            ui.weak(format!(
+                "Это клавиатура для раскладки {l}: показывается вместо основной, пока включён {l}. Символы на холсте — как в {l}."
+            ));
+        } else {
+            ui.weak("Включили язык — на месте этой панели появляется его клавиатура: свои кнопки, сколько нужно, ничего из других раскладок. «Эта же» — эта панель во всех раскладках.");
+        }
+        for l in layouts.iter().filter(|_| p.lang.is_none()) {
+            ui.horizontal(|ui| {
+                ui.label(format!("{l}:"));
+                let cur = p.lang_panels.get(l).cloned();
+                let shown = match &cur {
+                    Some(id) => list.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.clone()),
+                    None => "эта же панель".to_string(),
+                };
+                egui::ComboBox::from_id_salt(("lang_panel", l.as_str())).width(200.0).selected_text(shown).show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "эта же панель").clicked() {
+                        p.lang_panels.remove(l);
+                    }
+                    for (id, name) in list.iter().filter(|(id, _)| *id != this_id) {
+                        if ui.selectable_label(cur.as_ref() == Some(id), name).clicked() {
+                            p.lang_panels.insert(l.clone(), id.clone());
+                        }
+                    }
+                });
+                match cur {
+                    None => {
+                        let hover = format!("Копия этой панели такой, как она работает в {l}, но без слоёв раскладок — правьте её как обычную панель");
+                        if ui.button(format!("Создать для {l}")).on_hover_text(hover).clicked() {
+                            create_for = Some(l.clone());
+                        }
+                    }
+                    Some(id) => {
+                        if ui.button("Открыть").clicked() {
+                            open_id = Some(id);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(l) = create_for {
+            self.create_lang_panel(&l);
+        }
+        if let Some(id) = open_id {
+            self.open(&id);
+            return;
+        }
+        let Some(d) = self.doc.as_mut() else { return };
+        let p = &mut d.panel;
 
         ui.add_space(10.0);
         ui.heading("Показывать с программами");
