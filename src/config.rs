@@ -203,10 +203,6 @@ pub struct PanelDef {
     pub swipe_distance: Option<f32>,
     /// Показывать панель, пока активна одна из этих программ (`krita.exe`, `*photoshop*`).
     pub apps: Vec<String>,
-    /// Кнопка без своей подписи подписывается по действию (`false` — остаётся пустой).
-    pub auto_labels: bool,
-    /// Свайп без своей подписи или значка подписывается в углу по действию.
-    pub auto_hints: bool,
     pub keys: Vec<KeyDef>,
 }
 
@@ -432,10 +428,6 @@ struct PanelFile {
     swipe_distance: Option<f32>,
     #[serde(default)]
     apps: Vec<String>,
-    #[serde(default = "d_true")]
-    auto_labels: bool,
-    #[serde(default = "d_true")]
-    auto_hints: bool,
     #[serde(default, rename = "key")]
     keys: Vec<KeyFile>,
 }
@@ -731,8 +723,6 @@ fn convert_panel(id: &str, f: PanelFile) -> Result<PanelDef, String> {
         place: f.place,
         swipe_distance: f.swipe_distance.map(|v| v.clamp(0.05, 3.0)),
         apps: f.apps,
-        auto_labels: f.auto_labels,
-        auto_hints: f.auto_hints,
         keys,
     })
 }
@@ -1029,10 +1019,8 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_and_auto_labels() {
+    fn touchpad_speed() {
         let text = r#"
-            auto_hints = false
-
             [[key]]
             at = [0, 0]
             size = [4, 3]
@@ -1042,12 +1030,9 @@ mod tests {
             at = [4, 0]
             touchpad = true
             touchpad_speed = 2.5
-            label = ""
         "#;
         let def = convert_panel("t", toml::from_str(text).unwrap()).unwrap();
-        assert!(def.auto_labels && !def.auto_hints);
         assert_eq!(def.keys[0].touchpad, Some(1.0));
         assert_eq!(def.keys[1].touchpad, Some(2.5));
-        assert_eq!(def.keys[1].face_for(false, "EN").label, Some(""));
     }
 }

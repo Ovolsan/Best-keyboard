@@ -105,7 +105,6 @@ impl Slot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Act {
     pub steps: Vec<String>,
-    /// Своя подпись; `Some("")` — без подписи (автоподпись по действию не показывается).
     pub label: Option<String>,
     /// Значок в углу вместо подписи (для свайпов).
     pub icon: Option<String>,
@@ -181,8 +180,7 @@ pub struct EdLayer {
 
 impl EdLayer {
     pub fn is_empty(&self) -> bool {
-        // Пустая подпись `Some("")` — это «без подписи», тоже содержимое слоя.
-        self.label.is_none() && self.icon.as_deref().unwrap_or("").is_empty() && self.slots.iter().all(Act::is_empty)
+        self.label.as_deref().unwrap_or("").is_empty() && self.icon.as_deref().unwrap_or("").is_empty() && self.slots.iter().all(Act::is_empty)
     }
 }
 
@@ -316,8 +314,6 @@ pub struct EdPanel {
     pub place: String,
     pub swipe_distance: Option<f32>,
     pub apps: Vec<String>,
-    pub auto_labels: bool,
-    pub auto_hints: bool,
     pub keys: Vec<EdKey>,
 }
 
@@ -472,8 +468,6 @@ impl PanelDoc {
                 .and_then(Item::as_array)
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
-            auto_labels: b(doc.get("auto_labels"), true),
-            auto_hints: b(doc.get("auto_hints"), true),
             keys,
         };
         Ok(PanelDoc { id: id.to_string(), path, doc, panel })
@@ -576,8 +570,6 @@ impl PanelDoc {
         set_bool(d, "visible", p.visible, false);
         set_str(d, "place", Some(&p.place), Some("center"));
         set_num(d, "swipe_distance", p.swipe_distance, None);
-        set_bool(d, "auto_labels", p.auto_labels, true);
-        set_bool(d, "auto_hints", p.auto_hints, true);
         if p.apps.is_empty() {
             d.remove("apps");
         } else {
@@ -639,7 +631,7 @@ fn act_value(a: &Act) -> Option<Value> {
         return None;
     }
     let steps_value = if steps.len() == 1 { Value::from(steps[0]) } else { Value::Array(steps.into_iter().collect()) };
-    let label = a.label.as_deref();
+    let label = a.label.as_deref().filter(|l| !l.is_empty());
     let icon = a.icon.as_deref().filter(|l| !l.is_empty());
     if label.is_none() && icon.is_none() {
         return Some(steps_value);
@@ -657,7 +649,7 @@ fn act_value(a: &Act) -> Option<Value> {
 
 fn layer_value(l: &EdLayer) -> InlineTable {
     let mut t = InlineTable::new();
-    if let Some(v) = l.label.as_deref() {
+    if let Some(v) = l.label.as_deref().filter(|v| !v.is_empty()) {
         t.insert("label", Value::from(v));
     }
     if let Some(v) = l.icon.as_deref().filter(|v| !v.is_empty()) {
@@ -678,13 +670,7 @@ fn write_key(t: &mut Table, k: &EdKey) {
     } else {
         t["size"] = Item::Value(pair_value(k.size));
     }
-    // `label = ""` — без подписи; поля нет — подпись по действию.
-    match k.label.as_deref() {
-        Some(v) => t["label"] = toml_edit::value(v),
-        None => {
-            t.remove("label");
-        }
-    }
+    set_str(t, "label", k.label.as_deref(), None);
     set_str(t, "icon", k.icon.as_deref(), None);
     match k.touchpad {
         Some(speed) => {
@@ -872,25 +858,13 @@ tap = ["text:вс", "space"]
     }
 
     #[test]
-    fn no_label_and_touchpad_round_trip() {
-        let mut d = PanelDoc::parse("t", PathBuf::from("t.toml"), "[[key]]\nat = [0, 0]\ntap = \"a\"\nn = \"b\"\n").unwrap();
-        let k = &mut d.panel.keys[0];
-        k.label = Some(String::new());
-        k.slot_mut(Slot::N).label = Some(String::new());
-        *k.layer_label_mut(&LayerSel { lang: Some("RU".into()), shift: false }) = Some(String::new());
-        k.prune_layers();
+    fn touchpad_round_trip() {
+        let mut d = PanelDoc::parse("t", PathBuf::from("t.toml"), "[[key]]\nat = [0, 0]\ntap = \"a\"\n").unwrap();
         let i = d.add_key(EdKey { at: [1.0, 0.0], size: [4.0, 3.0], touchpad: Some(2.0), ..EdKey::default() });
-        d.panel.auto_hints = false;
         let text = d.render();
-        assert!(text.contains("label = \"\""), "{text}");
-        assert!(text.contains("n = { do = \"b\", label = \"\" }"), "{text}");
-        assert!(text.contains("lang.ru = { label = \"\" }"), "{text}");
         assert!(text.contains("touchpad = true") && text.contains("touchpad_speed = 2"), "{text}");
-        assert!(text.contains("auto_hints = false") && !text.contains("auto_labels"), "{text}");
         let back = PanelDoc::parse("t", PathBuf::from("t.toml"), &text).unwrap();
-        assert_eq!(back.panel.keys[0].label.as_deref(), Some(""));
         assert_eq!(back.panel.keys[i].touchpad, Some(2.0));
-        assert!(!back.panel.auto_hints && back.panel.auto_labels);
         let def = crate::config::parse_panel("t", &text).unwrap();
         assert_eq!(def.keys[1].touchpad, Some(2.0));
     }

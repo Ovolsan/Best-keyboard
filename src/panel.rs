@@ -231,15 +231,7 @@ impl Panel {
         let pv = View { labels: &plain, ..*v };
         let face = key.face_for(shift, lang);
         let icon = face.icon.cloned().filter(|_| circled.is_none());
-        // Без своей подписи кнопка подписывается по действию — если панель это разрешает.
-        // `label = ""` — подписи нет совсем.
-        let auto = || {
-            if icon.is_some() || !self.def.auto_labels {
-                String::new()
-            } else {
-                auto_label(face.tap, if face.shifted { &pv } else { v }, false)
-            }
-        };
+        let auto = || if icon.is_some() { String::new() } else { auto_label(face.tap, if face.shifted { &pv } else { v }, false) };
         let label = circled.unwrap_or_else(|| face.label.map(str::to_string).unwrap_or_else(auto));
         let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
         let hints: Vec<Hint> = Dir::ALL
@@ -252,13 +244,8 @@ impl Panel {
                     let text = match (&s.label, &s.icon) {
                         (Some(l), _) => l.clone(),
                         (None, Some(_)) => String::new(),
-                        (None, None) if self.def.auto_hints => auto_label(&s.actions, if shifted { &pv } else { v }, true),
-                        (None, None) => String::new(),
+                        (None, None) => auto_label(&s.actions, if shifted { &pv } else { v }, true),
                     };
-                    // Свайп без подписи и значка в углу не виден (и не теснит основную подпись).
-                    if text.is_empty() && s.icon.is_none() {
-                        return None;
-                    }
                     return Some(Hint { dir: d, text, icon: s.icon.clone(), active: swiping == Some(d) });
                 }
                 // Стрелки по краям показывают, что клавиша — слайдер.

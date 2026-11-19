@@ -118,7 +118,7 @@ fn square_style(ctx: &egui::Context) {
 
 /// Шаги действия без пустых строк и подпись — для сравнения.
 fn filled(a: &Act) -> (Vec<&str>, Option<&str>) {
-    (a.steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect(), a.label.as_deref())
+    (a.steps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect(), a.label.as_deref().filter(|l| !l.is_empty()))
 }
 
 fn icon_family() -> FontFamily {
@@ -751,7 +751,6 @@ impl Editor {
         let sel = self.layer_sel();
         let grid = self.grid;
         let Some(d) = self.doc.as_mut() else { return };
-        let (auto_labels, auto_hints) = (d.panel.auto_labels, d.panel.auto_hints);
         // Копия для рисования и попадания: сами кнопки меняются ниже, по ходу перетаскивания.
         let keys = &d.panel.keys.clone();
         let cols = keys.iter().map(|k| k.at[0] + k.size[0]).fold(4.0f32, f32::max) + 1.0;
@@ -816,12 +815,7 @@ impl Editor {
             // Холст показывает кнопку так, как она будет выглядеть в выбранном слое (Shift, раскладка).
             let (label, icon, tap) = k.face(&sel);
             let (label, icon) = (label.cloned(), icon.cloned());
-            // Без своей подписи — по действию (если панель разрешает); `""` — без подписи.
-            let main = match &label {
-                Some(l) => l.clone(),
-                None if auto_labels => tap.map(|(a, from)| act_text(a, held_shift(&sel, &from))).unwrap_or_default(),
-                None => String::new(),
-            };
+            let main = label.clone().unwrap_or_else(|| tap.map(|(a, from)| act_text(a, held_shift(&sel, &from))).unwrap_or_default());
             if k.touchpad.is_some() && main.is_empty() && icon.is_none() {
                 // На экране тачпад пустой; здесь подписан, чтобы его было видно.
                 painter.text(r.center(), Align2::CENTER_CENTER, "тачпад", FontId::proportional(cell * 0.3), color32(theme.hint));
@@ -851,13 +845,7 @@ impl Editor {
                     draw_icon_egui(&painter, &mut self.textures, ui.ctx(), &self.dir, icon, center, size, hint);
                     continue;
                 }
-                match a.label.as_deref() {
-                    Some("") => {}
-                    None if !auto_hints => {}
-                    _ => {
-                        painter.text(pos, anchor, act_text(a, held_shift(&sel, &from)), FontId::proportional(cell * 0.2), hint);
-                    }
-                }
+                painter.text(pos, anchor, act_text(a, held_shift(&sel, &from)), FontId::proportional(cell * 0.2), hint);
             }
             if self.selected.contains(&i) {
                 let gold = Color32::from_rgb(255, 200, 60);
@@ -1002,11 +990,6 @@ impl Editor {
         if !own {
             p.swipe_distance = None;
         }
-        ui.checkbox(&mut p.auto_labels, "Подписывать кнопки по действию").on_hover_text(
-            "Кнопка без своей подписи показывает, что делает: букву, ⌫, Enter, Ctrl, стрелку. Выключено — такая кнопка пустая (или только со значком)",
-        );
-        ui.checkbox(&mut p.auto_hints, "Подписывать свайпы в углах по действию")
-            .on_hover_text("Выключено — в углах видны только свои подписи и значки свайпов");
 
         ui.add_space(10.0);
         ui.heading("Показывать с программами");
@@ -1086,7 +1069,6 @@ impl Editor {
             }
             _ => {}
         }
-        let auto_labels = d.panel.auto_labels;
         let k = &mut d.panel.keys[i];
         // Раскладки: установленные в Windows и те, для которых у кнопки уже есть слой (•).
         let mut langs: Vec<String> = self.layouts.iter().map(|(l, _)| l.clone()).collect();
@@ -1126,24 +1108,13 @@ impl Editor {
         let mut pick_icon = false;
         egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Подпись");
-            let hint = match face_text(k, &sel) {
-                _ if sel.is_base() && auto_labels && k.touchpad.is_none() => "из действия".to_string(),
-                _ if sel.is_base() => "нет".to_string(),
-                now if now.is_empty() => "сейчас: нет".to_string(),
-                now => format!("сейчас: {now}"),
-            };
-            ui.horizontal(|ui| {
-                let current = k.layer_label(&sel).cloned();
-                let mut none = current.as_deref() == Some("");
-                let mut label = current.unwrap_or_default();
-                let before = (label.clone(), none);
-                ui.add_enabled(!none, egui::TextEdit::singleline(&mut label).hint_text(hint).desired_width(150.0));
-                ui.checkbox(&mut none, "без подписи")
-                    .on_hover_text("Не подписывать кнопку по действию: она пустая или только со значком. Действия остаются");
-                if (label.clone(), none) != before {
-                    *k.layer_label_mut(&sel) = if none { Some(String::new()) } else { (!label.is_empty()).then_some(label) };
-                }
-            });
+            let hint = if sel.is_base() { "из действия".to_string() } else { format!("сейчас: {}", face_text(k, &sel)) };
+            let mut label = k.layer_label(&sel).cloned().unwrap_or_default();
+            let before = label.clone();
+            ui.add(egui::TextEdit::singleline(&mut label).hint_text(hint).desired_width(180.0));
+            if label != before {
+                *k.layer_label_mut(&sel) = (!label.is_empty()).then_some(label);
+            }
             ui.end_row();
             ui.label("Значок");
             ui.horizontal(|ui| {
@@ -1372,7 +1343,6 @@ impl Editor {
         };
         let orig = keys[0].clone();
         let mut proto = orig.clone();
-        let mut set_label: Option<Option<String>> = None;
 
         ui.add_space(6.0);
         // Место группы — левый верхний угол её рамки; изменение сдвигает все кнопки вместе.
@@ -1410,17 +1380,6 @@ impl Editor {
                     proto.font = None;
                 }
                 mark(ui, differs(&|k| format!("{:?}", k.font)));
-            });
-            ui.end_row();
-            ui.label("Подпись");
-            ui.horizontal(|ui| {
-                if ui.button("убрать у всех").on_hover_text("Без подписи: кнопки пустые или только со значком").clicked() {
-                    set_label = Some(Some(String::new()));
-                }
-                if ui.button("по действию").on_hover_text("Убрать свои подписи — кнопки подпишутся сами").clicked() {
-                    set_label = Some(None);
-                }
-                mark(ui, differs(&|k| format!("{:?}", k.label)));
             });
             ui.end_row();
             ui.label("Значок");
@@ -1500,11 +1459,6 @@ impl Editor {
         }
 
         // Перенос изменённых полей на все выделенные кнопки.
-        if let Some(label) = set_label {
-            for &i in &self.selected {
-                d.panel.keys[i].label = label.clone();
-            }
-        }
         if proto == orig {
             return;
         }
@@ -1687,7 +1641,7 @@ fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<String>, slot: Slot
     let body = match &inherited {
         Some(i) => i.clone(),
         None if a.is_empty() => "—".to_string(),
-        None => a.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| short(&a.steps)),
+        None => a.label.clone().unwrap_or_else(|| short(&a.steps)),
     };
     let text = if arrow.is_empty() { body } else { format!("{arrow} {body}") };
     let mut rich = RichText::new(text);
@@ -1841,14 +1795,9 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
     if labeled {
         ui.horizontal(|ui| {
             ui.label("Подпись в углу:");
-            let mut none = a.label.as_deref() == Some("");
             let mut label = a.label.clone().unwrap_or_default();
-            let before = (label.clone(), none);
-            ui.add_enabled(!none, egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(110.0));
-            ui.checkbox(&mut none, "без подписи").on_hover_text("Свайп работает, но в углу его не видно (значок, если задан, остаётся)");
-            if (label.clone(), none) != before {
-                a.label = if none { Some(String::new()) } else { (!label.is_empty()).then_some(label) };
-            }
+            ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(120.0));
+            a.label = (!label.is_empty()).then_some(label);
         });
         ui.horizontal(|ui| {
             ui.label("Значок в углу:");
