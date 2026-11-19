@@ -5,12 +5,45 @@
 
 use crate::keys;
 use std::sync::Mutex;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Метка наших событий в `dwExtraInfo` («BKEY»).
 pub const TAG: usize = 0x424B_4559;
 
 static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// Кнопки мыши, которые держит тачпад.
+static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+impl Button {
+    fn flags(self, up: bool) -> MOUSE_EVENT_FLAGS {
+        match (self, up) {
+            (Button::Left, false) => MOUSEEVENTF_LEFTDOWN,
+            (Button::Left, true) => MOUSEEVENTF_LEFTUP,
+            (Button::Right, false) => MOUSEEVENTF_RIGHTDOWN,
+            (Button::Right, true) => MOUSEEVENTF_RIGHTUP,
+            (Button::Middle, false) => MOUSEEVENTF_MIDDLEDOWN,
+            (Button::Middle, true) => MOUSEEVENTF_MIDDLEUP,
+        }
+    }
+}
+
+fn mouse_event(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: TAG },
+        },
+    }
+}
 
 fn key_event(vk: u16, up: bool) -> INPUT {
     let sc = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
@@ -105,4 +138,56 @@ pub fn release_all() {
     let vks: Vec<u16> = held().drain(..).collect();
     let events: Vec<INPUT> = vks.iter().rev().map(|&vk| key_event(vk, true)).collect();
     send(&events);
+    let buttons: Vec<Button> = BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+    for b in buttons {
+        send(&[mouse_event(0, 0, 0, b.flags(true))]);
+    }
+}
+
+// --- Мышь (тачпад) ---------------------------------------------------------------------------
+
+/// Сдвигает курсор на (dx, dy) пикселей экрана. Абсолютным положением: так скорость не зависит
+/// от настроек мыши Windows («повышенная точность» разгоняла бы относительный сдвиг).
+pub fn mouse_move_by(dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let mut p = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2));
+        let x = (p.x + dx).clamp(vx, vx + vw - 1);
+        let y = (p.y + dy).clamp(vy, vy + vh - 1);
+        // Нормированные координаты 0…65535 по всему виртуальному рабочему столу (все мониторы).
+        let nx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
+        let ny = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
+        send(&[mouse_event(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+    }
+}
+
+pub fn mouse_down(b: Button) {
+    send(&[mouse_event(0, 0, 0, b.flags(false))]);
+    let mut held = BUTTONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.contains(&b) {
+        held.push(b);
+    }
+}
+
+pub fn mouse_up(b: Button) {
+    send(&[mouse_event(0, 0, 0, b.flags(true))]);
+    BUTTONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&x| x != b);
+}
+
+pub fn click(b: Button) {
+    send(&[mouse_event(0, 0, 0, b.flags(false)), mouse_event(0, 0, 0, b.flags(true))]);
+}
+
+/// Колесо: `delta` в единицах WHEEL_DELTA (120 — один щелчок колеса); `horizontal` — вбок.
+pub fn wheel(delta: i32, horizontal: bool) {
+    if delta != 0 {
+        send(&[mouse_event(0, 0, delta, if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL })]);
+    }
 }

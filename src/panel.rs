@@ -6,6 +6,7 @@ use crate::gesture::{Circle, Dir};
 use crate::keys::{self, Labels};
 use crate::render::{Align, Gfx, Painter, Rect, Surface, TextStyle};
 use std::collections::HashMap;
+use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,35 @@ pub enum Phase {
     LongDone,
     /// Перетаскивание панели.
     Dragging,
+    /// Палец или перо на тачпаде.
+    Pad,
+}
+
+/// Жест на тачпаде: от первого касания до того, как подняты все пальцы.
+pub struct PadGesture {
+    pub key: usize,
+    /// Скорость курсора этого тачпада.
+    pub speed: f32,
+    pub started: Instant,
+    /// Сколько пальцев было одновременно (1 — курсор и щелчок, 2 — прокрутка и правый щелчок).
+    pub fingers: usize,
+    /// Сколько всего проведено, пикселей: от этого зависит, касание это или движение.
+    pub travel: f32,
+    /// Левая кнопка мыши зажата (подержали палец — перетаскивание).
+    pub button: bool,
+    /// Дробные остатки сдвига курсора и прокрутки.
+    pub rest: (f32, f32),
+    pub wheel: (f32, f32),
+    /// Ось прокрутки двумя пальцами (`true` — вбок), выбирается по первому движению.
+    pub axis: Option<bool>,
+    pub last_move: Instant,
+}
+
+impl PadGesture {
+    pub fn new(key: usize, speed: f32) -> PadGesture {
+        let now = Instant::now();
+        PadGesture { key, speed, started: now, fingers: 1, travel: 0.0, button: false, rest: (0.0, 0.0), wheel: (0.0, 0.0), axis: None, last_move: now }
+    }
 }
 
 /// Одно касание пальцем, пером или кнопкой мыши.
@@ -85,11 +115,12 @@ pub struct Panel {
     pub visible: bool,
     pub hover: Option<usize>,
     pub touches: Vec<Touch>,
+    pub pad: Option<PadGesture>,
 }
 
 impl Panel {
     pub fn new(id: String, def: PanelDef, hwnd: HWND, surface: Surface, dpi: u32, scale: f32, pos: (i32, i32)) -> Panel {
-        Panel { id, def, hwnd, surface, dpi, scale, pos, visible: false, hover: None, touches: Vec::new() }
+        Panel { id, def, hwnd, surface, dpi, scale, pos, visible: false, hover: None, touches: Vec::new(), pad: None }
     }
 
     /// Пикселей в одной точке настроек.
@@ -172,7 +203,11 @@ impl Panel {
         };
         let panel_on = matches!(key.tap.as_slice(), [Action::PanelToggle(id)] if v.shown.contains(id));
         let phase = touch.map(|t| t.phase);
+        let grabbed = self.pad.as_ref().is_some_and(|g| g.key == i && g.button);
         let (fill, text) = match (touch, mod_state) {
+            // Тачпад под пальцем чуть светлее, с зажатой кнопкой мыши — как зажатый модификатор.
+            _ if grabbed => (t.key_latched, t.text),
+            _ if phase == Some(Phase::Pad) => (t.key_hover, t.text),
             _ if phase == Some(Phase::Sliding) => (t.key_latched, t.hint_active),
             _ if matches!(phase, Some(Phase::Circled(_))) => (t.key_latched, t.hint_active),
             (Some(_), _) if swiping.is_some() => (t.key_hover, t.text),
@@ -196,18 +231,34 @@ impl Panel {
         let pv = View { labels: &plain, ..*v };
         let face = key.face_for(shift, lang);
         let icon = face.icon.cloned().filter(|_| circled.is_none());
-        let auto = || if icon.is_some() { String::new() } else { auto_label(face.tap, if face.shifted { &pv } else { v }, false) };
+        // Без своей подписи кнопка подписывается по действию — если панель это разрешает.
+        // `label = ""` — подписи нет совсем.
+        let auto = || {
+            if icon.is_some() || !self.def.auto_labels {
+                String::new()
+            } else {
+                auto_label(face.tap, if face.shifted { &pv } else { v }, false)
+            }
+        };
         let label = circled.unwrap_or_else(|| face.label.map(str::to_string).unwrap_or_else(auto));
         let sliding = touch.and_then(|t| t.slide.filter(|_| t.phase == Phase::Sliding)).map(|(h, _)| h);
         let hints: Vec<Hint> = Dir::ALL
             .into_iter()
             .filter_map(|d| {
+                if key.touchpad.is_some() {
+                    return None;
+                }
                 if let Some((s, shifted)) = key.swipe_for(d, shift, lang) {
                     let text = match (&s.label, &s.icon) {
                         (Some(l), _) => l.clone(),
                         (None, Some(_)) => String::new(),
-                        (None, None) => auto_label(&s.actions, if shifted { &pv } else { v }, true),
+                        (None, None) if self.def.auto_hints => auto_label(&s.actions, if shifted { &pv } else { v }, true),
+                        (None, None) => String::new(),
                     };
+                    // Свайп без подписи и значка в углу не виден (и не теснит основную подпись).
+                    if text.is_empty() && s.icon.is_none() {
+                        return None;
+                    }
                     return Some(Hint { dir: d, text, icon: s.icon.clone(), active: swiping == Some(d) });
                 }
                 // Стрелки по краям показывают, что клавиша — слайдер.

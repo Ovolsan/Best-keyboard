@@ -11,7 +11,7 @@ use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
 use crate::gesture::{self, Dir};
 use crate::input;
 use crate::keys::{self, Labels};
-use crate::panel::{Kind, ModState, Panel, Phase, Touch, View};
+use crate::panel::{Kind, ModState, PadGesture, Panel, Phase, Touch, View};
 use crate::render::{Align, Gfx, Rect as Box2, Surface, TextStyle};
 use crate::sound;
 use crate::tray::Tray;
@@ -496,6 +496,10 @@ impl App {
             return;
         }
         let kind = pointer_kind(id);
+        // Тачпад — пальцем или пером. Мышью за тачпад панель просто перетаскивается.
+        if kind != Kind::Mouse && self.pad_down(i, id, kind, x, y) {
+            return;
+        }
         let long_ms = self.settings.long_press_ms;
         self.click_sound(i, x, y);
         let p = &mut self.panels[i];
@@ -535,7 +539,7 @@ impl App {
             self.refresh();
             return;
         }
-        let key = p.key_at(x - p.pos.0, y - p.pos.1);
+        let key = p.key_at(x - p.pos.0, y - p.pos.1).filter(|&k| p.def.keys[k].touchpad.is_none());
         let mut touch = Touch {
             id,
             kind,
@@ -577,6 +581,9 @@ impl App {
     }
 
     fn pointer_move(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
+        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+            return self.pad_move(i, id, x, y);
+        }
         let shift = self.shift_on();
         let lang = self.labels.lang.clone();
         let s = &self.settings;
@@ -650,7 +657,7 @@ impl App {
                     changed = true;
                 }
             }
-            Phase::Sliding | Phase::Repeating | Phase::LongDone => {}
+            Phase::Sliding | Phase::Repeating | Phase::LongDone | Phase::Pad => {}
         }
         if t.phase == Phase::Sliding
             && let Some(k) = t.key
@@ -700,6 +707,9 @@ impl App {
     }
 
     fn pointer_up(&mut self, i: usize, id: u32, flags: u32) {
+        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+            return self.pad_up(i, id, flags & PF_CANCELED != 0);
+        }
         let shift = self.shift_on();
         let lang = self.labels.lang.clone();
         let mut layer = false;
@@ -770,6 +780,9 @@ impl App {
     }
 
     fn cancel_touch(&mut self, i: usize, id: u32) {
+        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+            return self.pad_up(i, id, true);
+        }
         let p = &mut self.panels[i];
         let Some(n) = p.touches.iter().position(|t| t.id == id) else { return };
         let t = p.touches.remove(n);
@@ -791,6 +804,9 @@ impl App {
 
     /// Долгое нажатие: повтор, своё действие или перетаскивание панели.
     fn touch_timer(&mut self, i: usize, id: u32) {
+        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+            return self.pad_hold(i, id);
+        }
         let repeat_ms = self.settings.repeat_interval_ms.max(10);
         let p = &mut self.panels[i];
         let (hwnd, pos) = (p.hwnd, p.pos);
@@ -829,6 +845,163 @@ impl App {
             self.render(i);
         } else {
             self.run_actions(i, &todo);
+        }
+    }
+
+    // --- Тачпад ------------------------------------------------------------------------------
+    //
+    // Один палец водит курсор, касание — щелчок, подержать и вести — перетаскивание (левая кнопка
+    // зажата). Двумя пальцами — прокрутка, касание двумя — правый щелчок, тремя — средний.
+
+    /// Сдвиг пальца, при котором это ещё касание, а не движение, пикселей.
+    fn pad_slop(&self, i: usize) -> f32 {
+        let p = &self.panels[i];
+        (p.def.unit * p.k() * 0.15).max(6.0)
+    }
+
+    /// Касание тачпада. `false` — касание не к тачпаду, его разбирает обычный код.
+    fn pad_down(&mut self, i: usize, id: u32, kind: Kind, x: i32, y: i32) -> bool {
+        let long_ms = self.settings.long_press_ms;
+        let p = &mut self.panels[i];
+        if p.pad.is_none() {
+            // Новый жест — только с тачпада и когда других касаний на панели нет.
+            let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1) else { return false };
+            let Some(speed) = p.def.keys[k].touchpad else { return false };
+            if p.touches.iter().any(|t| t.kind != Kind::Mouse) {
+                return false;
+            }
+            p.pad = Some(PadGesture::new(k, speed));
+            unsafe { SetTimer(Some(p.hwnd), TIMER_TOUCH + id as usize, long_ms, None) };
+        } else {
+            // Ещё палец — жест двумя пальцами: удержание первого уже не зажмёт кнопку мыши.
+            for t in p.touches.iter().filter(|t| t.phase == Phase::Pad) {
+                unsafe {
+                    let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + t.id as usize);
+                }
+            }
+        }
+        let key = p.pad.as_ref().map(|g| g.key);
+        p.touches.retain(|t| t.id != id);
+        p.touches.push(Touch {
+            id,
+            kind,
+            key,
+            start: (x, y),
+            last: (x, y),
+            origin: p.pos,
+            phase: Phase::Pad,
+            dir: None,
+            held: Vec::new(),
+            circle: Default::default(),
+            slide: None,
+        });
+        let n = p.touches.iter().filter(|t| t.phase == Phase::Pad).count();
+        if let Some(g) = p.pad.as_mut() {
+            g.fingers = g.fingers.max(n);
+        }
+        p.hover = None;
+        self.render(i);
+        true
+    }
+
+    fn pad_move(&mut self, i: usize, id: u32, x: i32, y: i32) {
+        let slop = self.pad_slop(i);
+        let p = &mut self.panels[i];
+        let unit = p.def.unit * p.k();
+        let hwnd = p.hwnd;
+        let n = p.touches.iter().filter(|t| t.phase == Phase::Pad).count().max(1);
+        let Some(t) = p.touches.iter_mut().find(|t| t.id == id) else { return };
+        let (dx, dy) = ((x - t.last.0) as f32, (y - t.last.1) as f32);
+        t.last = (x, y);
+        let Some(g) = p.pad.as_mut() else { return };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        g.travel += dx.hypot(dy);
+        if g.travel > slop {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TOUCH + id as usize);
+            }
+        }
+        let now = Instant::now();
+        if n >= 2 && !g.button {
+            // Прокрутка: каждый палец даёт свою долю общего сдвига. Содержимое едет за пальцами,
+            // как на сенсорном экране; щелчок колеса — на 0,4 клетки движения.
+            let k = 120.0 / (unit * 0.4).max(1.0);
+            g.wheel.0 -= dx / n as f32 * k;
+            g.wheel.1 += dy / n as f32 * k;
+            // Ось выбирается по первому заметному движению: прокрутка не уезжает вбок.
+            if g.axis.is_none() && g.wheel.0.abs() + g.wheel.1.abs() > 40.0 {
+                g.axis = Some(g.wheel.0.abs() > g.wheel.1.abs());
+            }
+            if let Some(horizontal) = g.axis {
+                let acc = if horizontal { &mut g.wheel.0 } else { &mut g.wheel.1 };
+                let units = (*acc / 20.0).trunc() * 20.0;
+                *acc -= units;
+                input::wheel(units as i32, horizontal);
+            }
+        } else if g.fingers == 1 || g.button {
+            // Курсор: медленно — точно, быстро — далеко.
+            let dt = now.duration_since(g.last_move).as_secs_f32() * 1000.0;
+            let v = if dt > 100.0 { 0.0 } else { dx.hypot(dy) / dt.max(4.0) };
+            let gain = g.speed * (1.25 + 2.0 * v.min(2.5));
+            g.rest.0 += dx * gain;
+            g.rest.1 += dy * gain;
+            let (mx, my) = (g.rest.0.trunc(), g.rest.1.trunc());
+            g.rest = (g.rest.0 - mx, g.rest.1 - my);
+            input::mouse_move_by(mx as i32, my as i32);
+        }
+        g.last_move = now;
+    }
+
+    /// Подержали палец на месте — левая кнопка мыши зажата до отпускания (перетаскивание, выделение).
+    fn pad_hold(&mut self, i: usize, id: u32) {
+        let slop = self.pad_slop(i);
+        let p = &mut self.panels[i];
+        unsafe {
+            let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
+        }
+        let Some(g) = p.pad.as_mut() else { return };
+        if g.fingers == 1 && !g.button && g.travel <= slop {
+            g.button = true;
+            input::mouse_down(input::Button::Left);
+            self.render(i);
+        }
+    }
+
+    fn pad_up(&mut self, i: usize, id: u32, canceled: bool) {
+        let slop = self.pad_slop(i);
+        let long_ms = self.settings.long_press_ms as u64;
+        let p = &mut self.panels[i];
+        unsafe {
+            let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
+        }
+        p.touches.retain(|t| t.id != id);
+        if p.touches.iter().any(|t| t.phase == Phase::Pad) {
+            return;
+        }
+        let Some(g) = p.pad.take() else { return };
+        let mut clicked = g.button;
+        if g.button {
+            input::mouse_up(input::Button::Left);
+        } else if !canceled {
+            // Касание: почти без движения и недолго. Двумя пальцами — правый щелчок, тремя — средний.
+            let limit = Duration::from_millis(if g.fingers == 1 { long_ms } else { long_ms * 2 });
+            if g.travel <= slop * g.fingers as f32 && g.started.elapsed() < limit {
+                input::click(match g.fingers {
+                    1 => input::Button::Left,
+                    2 => input::Button::Right,
+                    _ => input::Button::Middle,
+                });
+                clicked = true;
+            }
+        }
+        // Shift или Ctrl на одно нажатие действуют и на щелчок (Shift+щелчок — выделение до места).
+        if clicked && self.mods.iter().any(|(_, s)| *s == ModState::Latched) {
+            self.release_latched();
+            self.refresh();
+        } else {
+            self.render(i);
         }
     }
 
@@ -1421,7 +1594,7 @@ impl App {
     fn click_sound(&self, i: usize, x: i32, y: i32) {
         let Some((player, _)) = &self.sound else { return };
         let p = &self.panels[i];
-        let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1) else { return };
+        let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1).filter(|&k| p.def.keys[k].touchpad.is_none()) else { return };
         let (tap, _) = p.def.keys[k].tap_for(self.shift_on(), &self.labels.lang);
         let kind = match tap.first() {
             Some(Action::Keys(v)) if v.len() == 1 && keys::is_delete(v[0]) => sound::Kind::Delete,
