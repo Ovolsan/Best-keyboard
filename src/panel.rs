@@ -48,8 +48,10 @@ pub struct PadGesture {
     pub travel: f32,
     /// Левая кнопка мыши зажата (подержали палец — перетаскивание).
     pub button: bool,
-    /// Дробные остатки сдвига курсора и прокрутки.
-    pub rest: (f32, f32),
+    /// Где должен быть курсор. Своё положение, а не GetCursorPos: Windows при касании может
+    /// переставить стрелку под палец, а курсор тачпада остаётся там, куда его довели.
+    pub pos: (f32, f32),
+    /// Дробный остаток прокрутки.
     pub wheel: (f32, f32),
     /// Ось прокрутки двумя пальцами (`true` — вбок), выбирается по первому движению.
     pub axis: Option<bool>,
@@ -57,9 +59,15 @@ pub struct PadGesture {
 }
 
 impl PadGesture {
-    pub fn new(key: usize, speed: f32) -> PadGesture {
+    pub fn new(key: usize, speed: f32, pos: (i32, i32)) -> PadGesture {
         let now = Instant::now();
-        PadGesture { key, speed, started: now, fingers: 1, travel: 0.0, button: false, rest: (0.0, 0.0), wheel: (0.0, 0.0), axis: None, last_move: now }
+        let pos = (pos.0 as f32, pos.1 as f32);
+        PadGesture { key, speed, started: now, fingers: 1, travel: 0.0, button: false, pos, wheel: (0.0, 0.0), axis: None, last_move: now }
+    }
+
+    /// Целая точка курсора.
+    pub fn point(&self) -> (i32, i32) {
+        (self.pos.0.round() as i32, self.pos.1.round() as i32)
     }
 }
 

@@ -47,6 +47,8 @@ const WM_APP_SHOW: u32 = WM_APP + 3;
 const TIMER_POLL: usize = 1;
 const TIMER_RELOAD: usize = 2;
 const TIMER_SEQ: usize = 3;
+/// Вскоре после касания тачпада: вернуть и показать курсор, если Windows его спрятала или переставила.
+const TIMER_PAD: usize = 4;
 /// Таймеры касаний на окнах панелей: база + номер указателя.
 const TIMER_TOUCH: usize = 0x1000;
 
@@ -215,6 +217,8 @@ struct App {
     caret: Option<CaretIcon>,
     /// Звук нажатий (если включён) и настройки, из которых он собран.
     sound: Option<(sound::Player, SoundKey)>,
+    /// Где тачпад оставил курсор в последний раз.
+    pad_cursor: Option<(i32, i32)>,
 }
 
 type SoundKey = (u32, String, String, String);
@@ -265,6 +269,7 @@ impl App {
             menu_ctx: None,
             caret: None,
             sound: None,
+            pad_cursor: None,
         };
         app.caret = app.create_caret_icon().ok();
         app.update_sound();
@@ -853,6 +858,31 @@ impl App {
     // Один палец водит курсор, касание — щелчок, подержать и вести — перетаскивание (левая кнопка
     // зажата). Двумя пальцами — прокрутка, касание двумя — правый щелчок, тремя — средний.
 
+    /// Точка над одной из видимых панелей.
+    fn over_panels(&self, (x, y): (i32, i32)) -> bool {
+        self.panels.iter().any(|p| {
+            let (w, h) = p.size();
+            p.visible && x >= p.pos.0 && y >= p.pos.1 && x < p.pos.0 + w && y < p.pos.1 + h
+        })
+    }
+
+    /// После касания тачпада курсор должен быть виден и стоять там, куда его довели: Windows
+    /// прячет стрелку при касании и может поставить её под палец.
+    fn pad_settle(&mut self) {
+        if self.panels.iter().any(|p| p.pad.is_some()) {
+            return;
+        }
+        let Some(target) = self.pad_cursor else { return };
+        let now = input::cursor_pos();
+        if now.is_some_and(|c| self.over_panels(c)) {
+            input::mouse_move_to(target.0, target.1);
+        } else if input::cursor_hidden()
+            && let Some((x, y)) = now
+        {
+            input::mouse_move_to(x, y);
+        }
+    }
+
     /// Сдвиг пальца, при котором это ещё касание, а не движение, пикселей.
     fn pad_slop(&self, i: usize) -> f32 {
         let p = &self.panels[i];
@@ -862,6 +892,13 @@ impl App {
     /// Касание тачпада. `false` — касание не к тачпаду, его разбирает обычный код.
     fn pad_down(&mut self, i: usize, id: u32, kind: Kind, x: i32, y: i32) -> bool {
         let long_ms = self.settings.long_press_ms;
+        // Откуда вести курсор: где он сейчас, а если Windows уже поставила его под палец
+        // (на панель) — туда, где тачпад оставил его в прошлый раз.
+        let now = input::cursor_pos().unwrap_or((x, y));
+        let start = match self.pad_cursor {
+            Some(last) if self.over_panels(now) => last,
+            _ => now,
+        };
         let p = &mut self.panels[i];
         if p.pad.is_none() {
             // Новый жест — только с тачпада и когда других касаний на панели нет.
@@ -870,7 +907,8 @@ impl App {
             if p.touches.iter().any(|t| t.kind != Kind::Mouse) {
                 return false;
             }
-            p.pad = Some(PadGesture::new(k, speed));
+            p.pad = Some(PadGesture::new(k, speed, start));
+            input::mouse_move_to(start.0, start.1);
             unsafe { SetTimer(Some(p.hwnd), TIMER_TOUCH + id as usize, long_ms, None) };
         } else {
             // Ещё палец — жест двумя пальцами: удержание первого уже не зажмёт кнопку мыши.
@@ -915,6 +953,9 @@ impl App {
         t.last = (x, y);
         let Some(g) = p.pad.as_mut() else { return };
         if dx == 0.0 && dy == 0.0 {
+            // Палец стоит: курсор остаётся на своём месте и виден (касание его прячет).
+            let (cx, cy) = g.point();
+            input::mouse_move_to(cx, cy);
             return;
         }
         g.travel += dx.hypot(dy);
@@ -934,6 +975,9 @@ impl App {
             if g.axis.is_none() && g.wheel.0.abs() + g.wheel.1.abs() > 40.0 {
                 g.axis = Some(g.wheel.0.abs() > g.wheel.1.abs());
             }
+            // Колесо крутит окно под курсором, поэтому курсор — на своё место, а не под пальцы.
+            let (cx, cy) = g.point();
+            input::mouse_move_to(cx, cy);
             if let Some(horizontal) = g.axis {
                 let acc = if horizontal { &mut g.wheel.0 } else { &mut g.wheel.1 };
                 let units = (*acc / 20.0).trunc() * 20.0;
@@ -945,11 +989,12 @@ impl App {
             let dt = now.duration_since(g.last_move).as_secs_f32() * 1000.0;
             let v = if dt > 100.0 { 0.0 } else { dx.hypot(dy) / dt.max(4.0) };
             let gain = g.speed * (1.25 + 2.0 * v.min(2.5));
-            g.rest.0 += dx * gain;
-            g.rest.1 += dy * gain;
-            let (mx, my) = (g.rest.0.trunc(), g.rest.1.trunc());
-            g.rest = (g.rest.0 - mx, g.rest.1 - my);
-            input::mouse_move_by(mx as i32, my as i32);
+            g.pos = input::clamp_to_desktop(g.pos.0 + dx * gain, g.pos.1 + dy * gain);
+            let (cx, cy) = g.point();
+            input::mouse_move_to(cx, cy);
+        } else {
+            let (cx, cy) = g.point();
+            input::mouse_move_to(cx, cy);
         }
         g.last_move = now;
     }
@@ -964,6 +1009,8 @@ impl App {
         let Some(g) = p.pad.as_mut() else { return };
         if g.fingers == 1 && !g.button && g.travel <= slop {
             g.button = true;
+            let (cx, cy) = g.point();
+            input::mouse_move_to(cx, cy);
             input::mouse_down(input::Button::Left);
             self.render(i);
         }
@@ -981,6 +1028,11 @@ impl App {
             return;
         }
         let Some(g) = p.pad.take() else { return };
+        // Курсор — туда, куда его довели (и снова виден), щелчок — там же.
+        let (cx, cy) = g.point();
+        input::mouse_move_to(cx, cy);
+        self.pad_cursor = Some((cx, cy));
+        unsafe { SetTimer(Some(self.main), TIMER_PAD, 120, None) };
         let mut clicked = g.button;
         if g.button {
             input::mouse_up(input::Button::Left);
@@ -1196,6 +1248,12 @@ impl App {
                 }
             }
             TIMER_SEQ => self.run_deferred(),
+            TIMER_PAD => {
+                unsafe {
+                    let _ = KillTimer(Some(self.main), TIMER_PAD);
+                }
+                self.pad_settle();
+            }
             _ => {}
         }
     }

@@ -146,26 +146,46 @@ pub fn release_all() {
 
 // --- Мышь (тачпад) ---------------------------------------------------------------------------
 
-/// Сдвигает курсор на (dx, dy) пикселей экрана. Абсолютным положением: так скорость не зависит
-/// от настроек мыши Windows («повышенная точность» разгоняла бы относительный сдвиг).
-pub fn mouse_move_by(dx: i32, dy: i32) {
-    if dx == 0 && dy == 0 {
-        return;
-    }
+pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+}
+
+/// Курсор спрятан, потому что последним был ввод касанием (Windows прячет стрелку при касании).
+pub fn cursor_hidden() -> bool {
+    let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut ci) }.is_ok() && ci.flags.0 & CURSOR_SHOWING.0 == 0
+}
+
+/// Весь рабочий стол (все мониторы): левый верхний угол и размер.
+fn desktop() -> (i32, i32, i32, i32) {
     unsafe {
-        if GetCursorPos(&mut p).is_err() {
-            return;
-        }
-        let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-        let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2));
-        let x = (p.x + dx).clamp(vx, vx + vw - 1);
-        let y = (p.y + dy).clamp(vy, vy + vh - 1);
-        // Нормированные координаты 0…65535 по всему виртуальному рабочему столу (все мониторы).
-        let nx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
-        let ny = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
-        send(&[mouse_event(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
     }
+}
+
+/// Точка, прижатая к рабочему столу.
+pub fn clamp_to_desktop(x: f32, y: f32) -> (f32, f32) {
+    let (vx, vy, vw, vh) = desktop();
+    (x.clamp(vx as f32, (vx + vw - 1) as f32), y.clamp(vy as f32, (vy + vh - 1) as f32))
+}
+
+/// Ставит курсор в точку экрана событием мыши: так он и двигается в программах, и снова
+/// показывается, если Windows спрятала его из-за касания. Абсолютным положением — скорость
+/// не зависит от настроек мыши Windows («повышенная точность» разгоняла бы относительный сдвиг).
+pub fn mouse_move_to(x: i32, y: i32) {
+    let (vx, vy, vw, vh) = desktop();
+    let x = x.clamp(vx, vx + vw - 1);
+    let y = y.clamp(vy, vy + vh - 1);
+    // Нормированные координаты 0…65535 по всему виртуальному рабочему столу (все мониторы).
+    let nx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
+    let ny = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
+    send(&[mouse_event(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
 }
 
 pub fn mouse_down(b: Button) {
