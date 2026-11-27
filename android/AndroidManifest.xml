@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ru.ovoli.bestkeyboard">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- run:имя.пакета — запуск программ: им нужно видеть программы с ярлыком. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:extractNativeLibs="true"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/AppTheme">
+
+        <service
+            android:name=".BestKeyboardService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
+
+        <!-- Стрелка тачпада: рисует указатель поверх экрана и нажимает за пользователя. -->
+        <service
+            android:name=".PointerService"
+            android:exported="true"
+            android:label="@string/pointer_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/pointer" />
+        </service>
+
+        <!-- Окно приложения — редактор на Rust (egui), тот же, что на Windows: панели и настройки.
+             Свой процесс: окно egui создаётся один раз за жизнь процесса (см. EditorNative). -->
+        <activity
+            android:name=".EditorNative"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|density|uiMode"
+            android:exported="true"
+            android:process=":editor"
+            android:launchMode="singleTask"
+            android:label="@string/app_name"
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="best_keyboard" />
+        </activity>
+
+        <!-- «Настройки» клавиатуры из настроек Android: тот же редактор, сразу на вкладке «Настройки». -->
+        <activity-alias
+            android:name=".Settings"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:targetActivity=".EditorNative" />
+
+    </application>
+</manifest>

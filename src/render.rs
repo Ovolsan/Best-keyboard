@@ -19,41 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 use windows::core::{BOOL, HSTRING, Result, w};
 use windows_numerics::Vector2;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    pub l: f32,
-    pub t: f32,
-    pub r: f32,
-    pub b: f32,
-}
+pub use crate::engine::draw::{Align, Rect, TextStyle};
 
 impl Rect {
-    pub fn w(&self) -> f32 {
-        self.r - self.l
-    }
-
-    pub fn h(&self) -> f32 {
-        self.b - self.t
-    }
-
-    pub fn inset(&self, d: f32) -> Rect {
-        Rect { l: self.l + d, t: self.t + d, r: self.r - d, b: self.b - d }
-    }
-
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.l && x < self.r && y >= self.t && y < self.b
-    }
-
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.l, top: self.t, right: self.r, bottom: self.b }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Align {
-    Start,
-    Center,
-    End,
 }
 
 fn color(c: Color) -> D2D1_COLOR_F {
@@ -153,19 +124,6 @@ impl Gfx {
             Some((m.widthIncludingTrailingWhitespace, m.height))
         }
     }
-}
-
-/// Как нарисовать надпись. Если она не влезает в `max_w`×`max_h`, шрифт уменьшается.
-pub struct TextStyle {
-    pub size: f32,
-    pub bold: bool,
-    pub h: Align,
-    pub v: Align,
-    pub color: Color,
-    pub max_w: f32,
-    pub max_h: f32,
-    /// Рисовать шрифтом значков.
-    pub icon: bool,
 }
 
 /// Есть ли в системе семейство шрифтов.

@@ -1,0 +1,245 @@
+# Буквы нажимаются как физические клавиши, поэтому подписи сами меняются вместе с раскладкой RU/EN.
+# Свайпы: C V X Z A S F Y вверх — Ctrl+буква; пробел вверх — смена языка;
+# ⌫ влево — удалить слово; стрелки наружу — Home/End/PgUp/PgDn.
+# Пробел — слайдер: ведите влево-вправо, курсор идёт следом. С включённым Shift — выделение,
+# с Ctrl — по словам.
+# Круг по часовой на букве — заглавная буква.
+# Shift/Ctrl/Alt/Win: касание — на одно нажатие, двойное касание — фиксация.
+name = "Клавиатура мини"
+unit = 38
+visible = true
+place = "bottom"
+gap = 1
+padding = 0
+background = true
+opacity = 0.86
+
+[[key]]
+at = [0, 0]
+tap = "q"
+ne = "1"
+shift = { sw = { do = "shift+`", label = "~" }, nw = "`" }
+se = "esc"
+
+[[key]]
+at = [1, 0]
+tap = "w"
+ne = "2"
+shift = { tap = "shift+w" }
+sw = "shift+2"
+lang.ru = { sw = "@" }
+lang.uk = { sw = "@" }
+
+[[key]]
+at = [2, 0]
+tap = "e"
+ne = "3"
+
+[[key]]
+at = [3, 0]
+tap = "r"
+ne = "4"
+
+[[key]]
+at = [4, 0]
+tap = "t"
+ne = "5"
+lang.ru = { nw = "ё" }
+
+[[key]]
+at = [5, 0]
+tap = "y"
+se = { do = "ctrl+y", icon = "E7A6" }
+ne = "6"
+
+[[key]]
+at = [6, 0]
+tap = "u"
+ne = "7"
+lang.en = { sw = "?" }
+lang.ru = { sw = "shift+7", shift = { ne = "shift+7" } }
+lang.uk = { sw = "shift+7" }
+
+[[key]]
+at = [7, 0]
+tap = "i"
+ne = "8"
+
+[[key]]
+at = [8, 0]
+tap = "o"
+ne = "9"
+
+[[key]]
+at = [9, 0]
+tap = "p"
+ne = "0"
+se = "-"
+
+[[key]]
+at = [11, 0]
+tap = "backspace"
+repeat = true
+w = { do = "ctrl+backspace", label = "⇤" }
+se = { do = "delete", icon = "E74D" }
+
+[[key]]
+at = [0, 1]
+tap = "a"
+se = { do = "ctrl+a", icon = "E8B3" }
+
+[[key]]
+at = [1, 1]
+tap = "s"
+se = { do = "ctrl+s", icon = "E74E" }
+lang.uk = { nw = "]" }
+
+[[key]]
+at = [2, 1]
+tap = "d"
+
+[[key]]
+at = [3, 1]
+tap = "f"
+se = { do = "ctrl+f", icon = "E721" }
+
+[[key]]
+at = [4, 1]
+tap = "g"
+
+[[key]]
+at = [5, 1]
+tap = "h"
+
+[[key]]
+at = [6, 1]
+tap = "j"
+sw = "shift+["
+se = "shift+]"
+
+[[key]]
+at = [7, 1]
+tap = "k"
+sw = "["
+se = "]"
+
+[[key]]
+at = [8, 1]
+tap = "l"
+sw = '\'
+ne = 'shift+\'
+
+[[key]]
+at = [9, 1]
+tap = ";"
+
+[[key]]
+at = [10, 1]
+tap = "'"
+lang.en = { sw = '"' }
+
+[[key]]
+at = [9, 3]
+tap = "enter"
+ne = "scale:0.7,1,1.5,2"
+size = [2, 1]
+
+[[key]]
+at = [0, 2]
+tap = "mod:shift"
+icon = "E752"
+
+[[key]]
+at = [1, 2]
+tap = "z"
+se = { do = "ctrl+z", icon = "E7A7" }
+
+[[key]]
+at = [2, 2]
+tap = "x"
+se = { do = "ctrl+x", icon = "E8C6" }
+
+[[key]]
+at = [3, 2]
+tap = "c"
+se = { do = "ctrl+c", icon = "E8C8" }
+
+[[key]]
+at = [4, 2]
+tap = "v"
+se = { do = "ctrl+v", icon = "E77F" }
+
+[[key]]
+at = [5, 2]
+tap = "b"
+sw = "/"
+ne = "shift+/"
+lang.uk = { ne = "shift+/" }
+
+[[key]]
+at = [6, 2]
+tap = "n"
+
+[[key]]
+at = [7, 2]
+tap = "m"
+lang.ru = { nw = "ъ" }
+
+[[key]]
+at = [8, 2]
+tap = ","
+ne = '"'
+
+[[key]]
+at = [9, 2]
+tap = "."
+
+[[key]]
+at = [10, 2]
+tap = "/"
+lang.en = { tap = ".", sw = "," }
+lang.ru = { sw = "shift+/" }
+lang.uk = { sw = "shift+/" }
+
+[[key]]
+at = [0, 3]
+tap = "mod:ctrl"
+
+[[key]]
+at = [1, 3]
+tap = "mod:win"
+icon_size = 0.65
+icon = "icons/microsoft-windows.svg"
+
+[[key]]
+at = [2, 3]
+tap = "mod:alt"
+
+[[key]]
+at = [3, 3]
+size = [5, 1]
+tap = "space"
+slider = { left = "left", right = "right" }
+sw = "lang:ru"
+s = "lang:en"
+se = "lang:uk"
+
+[[key]]
+at = [8, 3]
+s = "down"
+n = "up"
+w = "left"
+e = "right"
+long = "move"
+
+[[key]]
+at = [10, 0]
+lang.en = { tap = "/" }
+lang.ru = { tap = "х" }
+lang.uk = { tap = "х" }
+
+[[key]]
+at = [11, 1]
+size = [1, 2]
+touchpad = true
+label = "Тачпад"

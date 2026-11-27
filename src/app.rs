@@ -8,10 +8,11 @@ use crate::action::{Action, Lang, ScaleTo};
 use crate::autostart;
 use crate::winutil;
 use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
-use crate::gesture::{self, Dir};
+use crate::engine::mods::{KeyOp, ModState, Mods};
+use crate::engine::touch::{Effect, Env, Geo, Keypad, Rules, SecondFinger, Touch};
 use crate::input;
 use crate::keys::{self, Labels};
-use crate::panel::{Kind, ModState, PadGesture, Panel, Phase, Touch, View};
+use crate::panel::{Kind, PadGesture, Panel, Phase, View};
 use crate::render::{Align, Gfx, Rect as Box2, Surface, TextStyle};
 use crate::sound;
 use crate::tray::Tray;
@@ -202,8 +203,7 @@ struct App {
     hinst: HINSTANCE,
     tray: Tray,
     pid: u32,
-    mods: Vec<(u16, ModState)>,
-    last_sticky: HashMap<u16, Instant>,
+    mods: Mods,
     labels: Labels,
     deferred: Vec<Deferred>,
     fingerprint: Vec<(PathBuf, Option<SystemTime>)>,
@@ -262,8 +262,7 @@ impl App {
             hinst,
             tray,
             pid,
-            mods: Vec::new(),
-            last_sticky: HashMap::new(),
+            mods: Mods::default(),
             labels: Labels::read(None, pid, false),
             deferred: Vec::new(),
             closed: false,
@@ -544,7 +543,7 @@ impl App {
             theme: &self.settings.theme,
             bold: self.settings.bold,
             labels: &self.labels,
-            mods: &self.mods,
+            mods: &self.mods.list,
             names: &self.names,
             shown: &shown,
         };
@@ -597,97 +596,23 @@ impl App {
         if kind != Kind::Mouse && self.pad_down(i, id, kind, x, y) {
             return;
         }
-        let long_ms = self.settings.long_press_ms;
         self.click_sound(i, x, y);
         let p = &mut self.panels[i];
-        // Второй палец на панели — перетаскивание всей панели двумя пальцами.
-        // Кнопка под первым пальцем при этом не срабатывает.
-        if kind == Kind::Touch
-            && let Some(first) = p.touches.iter_mut().find(|t| t.kind == Kind::Touch)
-        {
-            // Если панель уже тащат одним пальцем, второй палец просто ничего не делает.
-            let phase = if first.phase == Phase::Dragging {
-                Phase::LongDone
-            } else {
-                unsafe {
-                    let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + first.id as usize);
-                }
-                for vk in first.held.drain(..) {
-                    input::release(vk);
-                }
-                first.phase = Phase::LongDone;
-                Phase::Dragging
-            };
-            let touch = Touch {
-                id,
-                kind,
-                key: None,
-                start: (x, y),
-                last: (x, y),
-                origin: p.pos,
-                phase,
-                dir: None,
-                held: Vec::new(),
-                circle: Default::default(),
-                slide: None,
-            };
-            p.touches.retain(|t| t.id != id);
-            p.touches.push(touch);
-            self.refresh();
-            return;
-        }
-        let key = p.key_at(x - p.pos.0, y - p.pos.1).filter(|&k| p.def.keys[k].touchpad.is_none());
-        let mut touch = Touch {
-            id,
-            kind,
-            key,
-            start: (x, y),
-            last: (x, y),
-            origin: p.pos,
-            phase: if key.is_some() { Phase::Pressed } else { Phase::Dragging },
-            dir: None,
-            held: Vec::new(),
-            circle: Default::default(),
-            slide: None,
-        };
+        p.kinds.insert(id, kind);
         if kind == Kind::Mouse {
             unsafe { SetCapture(p.hwnd) };
         }
-        if let Some(k) = key {
-            let def = &p.def.keys[k];
-            if let Some(vks) = def.holds() {
-                for &vk in vks {
-                    if !input::is_held(vk) {
-                        input::press(vk);
-                        touch.held.push(vk);
-                    }
-                }
-            } else if def.repeat || !def.long.is_empty() {
-                unsafe { SetTimer(Some(p.hwnd), TIMER_TOUCH + id as usize, long_ms, None) };
-            }
-        }
         p.hover = None;
-        p.touches.retain(|t| t.id != id);
-        let holds = !touch.held.is_empty();
-        p.touches.push(touch);
-        if holds {
-            self.refresh();
-        } else {
-            self.render(i);
-        }
+        let key = p.key_at(x - p.pos.0, y - p.pos.1).filter(|&k| p.def.keys[k].touchpad.is_none());
+        self.keypad(i, |kp, env| kp.down(env, id, kind == Kind::Touch, x as f32, y as f32, key));
     }
 
     fn pointer_move(&mut self, i: usize, id: u32, flags: u32, x: i32, y: i32) {
-        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+        if self.panels[i].keypad.touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
             return self.pad_move(i, id, x, y);
         }
-        let shift = self.shift_on();
-        let lang = self.labels.lang.clone();
-        let s = &self.settings;
         let p = &mut self.panels[i];
-        let unit = p.def.unit * p.k();
-        let distance = p.def.swipe_distance.unwrap_or(s.swipe_distance);
-        let Some(t) = p.touches.iter_mut().find(|t| t.id == id) else {
+        if p.keypad.find(id).is_none() {
             // Перо над панелью или мышь без нажатия — подсветка кнопки.
             if flags & PF_INCONTACT == 0 {
                 let hover = p.key_at(x - p.pos.0, y - p.pos.1);
@@ -697,97 +622,8 @@ impl App {
                 }
             }
             return;
-        };
-        t.last = (x, y);
-        let (dx, dy) = ((x - t.start.0) as f32, (y - t.start.1) as f32);
-        // Палец толще пера, поэтому для него порог свайпа свой (в той же пропорции и на панелях со своим порогом).
-        let threshold = unit
-            * match t.kind {
-                Kind::Touch => distance * s.swipe_distance_touch / s.swipe_distance.max(0.01),
-                _ => distance,
-            };
-        let mut changed = false;
-        let mut drag_to = None;
-        let mut slid: Vec<Vec<Action>> = Vec::new();
-        match t.phase {
-            Phase::Dragging => drag_to = Some((t.origin.0 + dx as i32, t.origin.1 + dy as i32)),
-            Phase::Pressed | Phase::Swiping | Phase::Circled(_) => {
-                let Some(k) = t.key else { return };
-                let def = &p.def.keys[k];
-                if def.holds().is_some() {
-                    return;
-                }
-                if s.circles {
-                    t.circle.update(x as f32, y as f32, (unit * 0.08).max(2.0));
-                }
-                let far = dx.hypot(dy) >= threshold;
-                if far {
-                    // Сдвиг отменяет долгое нажатие.
-                    unsafe {
-                        let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
-                    }
-                }
-                let circled = s.circles.then(|| t.circle.done(s.circle_degrees)).flatten().filter(|&cw| def.circle(cw).is_some());
-                // Слайдер — только если вести почти по его оси (±22,5°) и в этом направлении нет
-                // своего свайпа: движения в углы и свайпы остаются свайпами.
-                let exact = gesture::exact(dx, dy);
-                let horizontal = matches!(exact, Dir::E | Dir::W);
-                let along = horizontal || matches!(exact, Dir::N | Dir::S);
-                let slides = along
-                    && def.swipe_for(exact, shift, &lang).is_none()
-                    && def.slider.as_ref().is_some_and(|sl| if horizontal { sl.horizontal() } else { sl.vertical() });
-                let (phase, dir) = match t.phase {
-                    // Обведённый круг уже не отменяется: можно спокойно довести линию.
-                    Phase::Circled(cw) => (Phase::Circled(cw), None),
-                    _ if circled.is_some() => (Phase::Circled(circled == Some(true)), None),
-                    _ if far && slides => {
-                        let start = if horizontal { t.start.0 } else { t.start.1 } as f32;
-                        t.slide = Some((horizontal, start));
-                        (Phase::Sliding, None)
-                    }
-                    _ if far && def.has_swipes_for(shift, &lang) => (Phase::Swiping, gesture::pick(dx, dy, |d| def.swipe_for(d, shift, &lang).is_some())),
-                    _ => (Phase::Pressed, None),
-                };
-                if phase != t.phase || dir != t.dir {
-                    t.phase = phase;
-                    t.dir = dir;
-                    changed = true;
-                }
-            }
-            Phase::Sliding | Phase::Repeating | Phase::LongDone | Phase::Pad => {}
         }
-        if t.phase == Phase::Sliding
-            && let Some(k) = t.key
-            && let Some(sl) = &p.def.keys[k].slider
-            && let Some((horizontal, mut anchor)) = t.slide
-        {
-            let pos = if horizontal { x } else { y } as f32;
-            let step = sl.step.unwrap_or(s.slide_step) * unit;
-            let (back, fwd) = if horizontal { (&sl.left, &sl.right) } else { (&sl.up, &sl.down) };
-            while pos - anchor >= step && slid.len() < 100 {
-                anchor += step;
-                slid.push(fwd.clone());
-            }
-            while anchor - pos >= step && slid.len() < 100 {
-                anchor -= step;
-                slid.push(back.clone());
-            }
-            t.slide = Some((horizontal, anchor));
-        }
-        if let Some(pos) = drag_to {
-            let pos = self.snapped(i, pos);
-            let p = &mut self.panels[i];
-            p.pos = pos;
-            move_window(p);
-        }
-        for actions in &slid {
-            self.slide_step(i, actions);
-        }
-        if !slid.is_empty() {
-            self.refresh();
-        } else if changed {
-            self.render(i);
-        }
+        self.keypad(i, |kp, env| kp.moved(env, id, x as f32, y as f32));
     }
 
     /// Один шаг слайдера. Модификаторы на одно нажатие не сбрасываются до конца движения:
@@ -804,96 +640,36 @@ impl App {
     }
 
     fn pointer_up(&mut self, i: usize, id: u32, flags: u32) {
-        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+        if self.panels[i].keypad.touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
             return self.pad_up(i, id, flags & PF_CANCELED != 0);
         }
-        let shift = self.shift_on();
-        let lang = self.labels.lang.clone();
-        let mut layer = false;
         let p = &mut self.panels[i];
-        let Some(n) = p.touches.iter().position(|t| t.id == id) else { return };
-        let t = p.touches.remove(n);
-        unsafe {
-            let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
-            if t.kind == Kind::Mouse {
+        if p.kinds.remove(&id) == Some(Kind::Mouse) {
+            unsafe {
                 let _ = ReleaseCapture();
             }
         }
-        for &vk in &t.held {
-            input::release(vk);
-        }
-        let mut todo = Vec::new();
-        if flags & PF_CANCELED == 0
-            && let Some(k) = t.key
-        {
-            let def = &p.def.keys[k];
-            match t.phase {
-                Phase::Pressed if def.holds().is_none() => {
-                    // Без свайпов кнопка ведёт себя как обычная: отпустил за её пределами — отмена.
-                    let slack = p.def.gap * p.k();
-                    let inside = p.key_rect(k).inset(-slack).contains((t.last.0 - p.pos.0) as f32, (t.last.1 - p.pos.1) as f32);
-                    if inside || def.has_swipes_for(shift, &lang) {
-                        let (tap, from_layer) = def.tap_for(shift, &lang);
-                        (todo, layer) = (tap.to_vec(), from_layer);
-                    }
-                }
-                Phase::Swiping => {
-                    (todo, layer) = match t.dir.and_then(|d| def.swipe_for(d, shift, &lang)) {
-                        Some((s, from_layer)) => (s.actions.clone(), from_layer),
-                        None => {
-                            let (tap, from_layer) = def.tap_for(shift, &lang);
-                            (tap.to_vec(), from_layer)
-                        }
-                    };
-                }
-                Phase::Circled(cw) => todo = def.circle(cw).unwrap_or_default(),
-                _ => {}
-            }
-        }
-        if t.phase == Phase::Sliding {
-            self.release_latched();
-        }
-        if t.phase == Phase::Dragging {
-            self.remember(i);
-            self.save();
-        }
-        if !todo.is_empty() && layer {
-            self.run_shift_layer(i, &todo);
-        } else if !todo.is_empty() {
-            self.run_actions(i, &todo);
-        } else if !t.held.is_empty() {
-            self.refresh();
-        } else {
-            self.render(i);
-        }
+        self.keypad(i, |kp, env| kp.up(env, id, flags & PF_CANCELED != 0));
     }
 
     fn pointer_leave(&mut self, i: usize, id: u32) {
         let p = &mut self.panels[i];
-        if p.touches.iter().all(|t| t.id != id) && p.hover.is_some() {
+        if p.keypad.touches.iter().all(|t| t.id != id) && p.hover.is_some() {
             p.hover = None;
             self.render(i);
         }
     }
 
     fn cancel_touch(&mut self, i: usize, id: u32) {
-        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+        if self.panels[i].keypad.touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
             return self.pad_up(i, id, true);
         }
-        let p = &mut self.panels[i];
-        let Some(n) = p.touches.iter().position(|t| t.id == id) else { return };
-        let t = p.touches.remove(n);
-        unsafe {
-            let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
-        }
-        for &vk in &t.held {
-            input::release(vk);
-        }
-        self.render(i);
+        self.panels[i].kinds.remove(&id);
+        self.keypad(i, |kp, _| kp.cancel(id));
     }
 
     fn cancel_touches(&mut self, i: usize) {
-        let ids: Vec<u32> = self.panels[i].touches.iter().map(|t| t.id).collect();
+        let ids: Vec<u32> = self.panels[i].keypad.touches.iter().map(|t| t.id).collect();
         for id in ids {
             self.cancel_touch(i, id);
         }
@@ -901,47 +677,105 @@ impl App {
 
     /// Долгое нажатие: повтор, своё действие или перетаскивание панели.
     fn touch_timer(&mut self, i: usize, id: u32) {
-        if self.panels[i].touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
+        if self.panels[i].keypad.touches.iter().any(|t| t.id == id && t.phase == Phase::Pad) {
             return self.pad_hold(i, id);
         }
-        let repeat_ms = self.settings.repeat_interval_ms.max(10);
+        // Таймер Windows повторяется сам: движок заведёт его снова, если нужен повтор.
+        unsafe {
+            let _ = KillTimer(Some(self.panels[i].hwnd), TIMER_TOUCH + id as usize);
+        }
+        self.keypad(i, |kp, env| kp.timer(env, id));
+    }
+
+    /// Касание панели `i` — общему движку (координаты экрана), затем выполнить то, что он вернул.
+    fn keypad(&mut self, i: usize, f: impl FnOnce(&mut Keypad, &Env) -> Vec<Effect>) {
+        let shift = self.shift_on();
+        let lang = self.labels.lang.clone();
         let p = &mut self.panels[i];
-        let (hwnd, pos) = (p.hwnd, p.pos);
-        let timer = TIMER_TOUCH + id as usize;
-        let stop = || unsafe {
-            let _ = KillTimer(Some(hwnd), timer);
+        let k = p.k();
+        let (ox, oy) = (p.pos.0 as f32, p.pos.1 as f32);
+        let rects: Vec<Box2> = (0..p.def.keys.len())
+            .map(|n| {
+                let r = p.key_rect(n);
+                Box2 { l: r.l + ox, t: r.t + oy, r: r.r + ox, b: r.b + oy }
+            })
+            .collect();
+        let key_rect = |n: usize| rects[n];
+        let unit = p.def.unit * k;
+        let env = Env {
+            settings: &self.settings,
+            def: &p.def,
+            shift,
+            lang: &lang,
+            geo: Geo { unit, unit_x: unit, unit_y: unit, key_rect: &key_rect, slack: p.def.gap * k, min_threshold: 0.0, min_step: 2.0 },
+            rules: Rules { second_finger: SecondFinger::Drag, drag_empty: true, long_move: true },
+            now_ms: now_ms(),
+            is_held: &input::is_held,
         };
-        let Some(t) = p.touches.iter_mut().find(|t| t.id == id) else { return stop() };
-        let Some(k) = t.key else { return stop() };
-        let def = &p.def.keys[k];
-        let todo = match t.phase {
-            Phase::Pressed if def.repeat => {
-                t.phase = Phase::Repeating;
-                unsafe { SetTimer(Some(hwnd), timer, repeat_ms, None) };
-                def.tap.clone()
+        let fx = f(&mut p.keypad, &env);
+        self.apply(i, fx);
+    }
+
+    /// Выполнить то, что вернул движок: действия, удержание, таймеры, перетаскивание, перерисовку.
+    fn apply(&mut self, i: usize, fx: Vec<Effect>) {
+        let (mut refresh, mut redraw, mut ran) = (false, false, false);
+        for e in fx {
+            match e {
+                Effect::Run { actions, shift_layer } => {
+                    // Действия сами перерисовывают все панели.
+                    if shift_layer {
+                        self.run_shift_layer(i, &actions);
+                    } else {
+                        self.run_actions(i, &actions);
+                    }
+                    (ran, refresh, redraw) = (true, false, false);
+                }
+                Effect::Slide(actions) => {
+                    self.slide_step(i, &actions);
+                    refresh = true;
+                }
+                Effect::SlideEnd => {
+                    self.release_latched();
+                    refresh = true;
+                }
+                Effect::Press(vks) => {
+                    vks.iter().for_each(|&vk| input::press(vk));
+                    refresh = true;
+                }
+                Effect::Release(vks) => {
+                    vks.iter().for_each(|&vk| input::release(vk));
+                    refresh = true;
+                }
+                Effect::Timer(id, ms) => unsafe {
+                    SetTimer(Some(self.panels[i].hwnd), TIMER_TOUCH + id as usize, ms, None);
+                },
+                Effect::CancelTimer(id) => unsafe {
+                    let _ = KillTimer(Some(self.panels[i].hwnd), TIMER_TOUCH + id as usize);
+                },
+                Effect::DragStart(_) => {
+                    let p = &mut self.panels[i];
+                    p.drag_origin = p.pos;
+                    redraw = true;
+                }
+                Effect::Drag(_, dx, dy) => {
+                    let o = self.panels[i].drag_origin;
+                    let pos = self.snapped(i, (o.0 + dx as i32, o.1 + dy as i32));
+                    let p = &mut self.panels[i];
+                    p.pos = pos;
+                    move_window(p);
+                }
+                Effect::DragEnd(_) => {
+                    self.remember(i);
+                    self.save();
+                    redraw = true;
+                }
+                Effect::Redraw => redraw |= !ran,
             }
-            Phase::Repeating => def.tap.clone(),
-            Phase::Pressed if matches!(def.long.as_slice(), [Action::Move]) => {
-                stop();
-                t.phase = Phase::Dragging;
-                t.start = t.last;
-                t.origin = pos;
-                Vec::new()
-            }
-            Phase::Pressed => {
-                stop();
-                t.phase = Phase::LongDone;
-                def.long.clone()
-            }
-            _ => {
-                stop();
-                Vec::new()
-            }
-        };
-        if todo.is_empty() {
+        }
+        if refresh {
+            self.refresh();
+        } else if redraw {
             self.render(i);
-        } else {
-            self.run_actions(i, &todo);
         }
     }
 
@@ -1011,7 +845,7 @@ impl App {
             // Новый жест — только с тачпада и когда других касаний на панели нет.
             let Some(k) = p.key_at(x - p.pos.0, y - p.pos.1) else { return false };
             let Some(speed) = p.def.keys[k].touchpad else { return false };
-            if p.touches.iter().any(|t| t.kind != Kind::Mouse) {
+            if p.keypad.touches.iter().any(|t| p.kinds.get(&t.id) != Some(&Kind::Mouse)) {
                 return false;
             }
             p.pad = Some(PadGesture::new(k, speed, start));
@@ -1019,28 +853,17 @@ impl App {
             unsafe { SetTimer(Some(p.hwnd), TIMER_TOUCH + id as usize, long_ms, None) };
         } else {
             // Ещё палец — жест двумя пальцами: удержание первого уже не зажмёт кнопку мыши.
-            for t in p.touches.iter().filter(|t| t.phase == Phase::Pad) {
+            for t in p.keypad.touches.iter().filter(|t| t.phase == Phase::Pad) {
                 unsafe {
                     let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + t.id as usize);
                 }
             }
         }
         let key = p.pad.as_ref().map(|g| g.key);
-        p.touches.retain(|t| t.id != id);
-        p.touches.push(Touch {
-            id,
-            kind,
-            key,
-            start: (x, y),
-            last: (x, y),
-            origin: p.pos,
-            phase: Phase::Pad,
-            dir: None,
-            held: Vec::new(),
-            circle: Default::default(),
-            slide: None,
-        });
-        let n = p.touches.iter().filter(|t| t.phase == Phase::Pad).count();
+        p.keypad.touches.retain(|t| t.id != id);
+        p.keypad.touches.push(Touch::new(id, kind == Kind::Touch, key, x as f32, y as f32, Phase::Pad, now_ms()));
+        p.kinds.insert(id, kind);
+        let n = p.keypad.touches.iter().filter(|t| t.phase == Phase::Pad).count();
         if let Some(g) = p.pad.as_mut() {
             g.fingers = g.fingers.max(n);
         }
@@ -1058,10 +881,10 @@ impl App {
         let p = &mut self.panels[i];
         let unit = p.def.unit * p.k();
         let hwnd = p.hwnd;
-        let n = p.touches.iter().filter(|t| t.phase == Phase::Pad).count().max(1);
-        let Some(t) = p.touches.iter_mut().find(|t| t.id == id) else { return };
-        let (dx, dy) = ((x - t.last.0) as f32, (y - t.last.1) as f32);
-        t.last = (x, y);
+        let n = p.keypad.touches.iter().filter(|t| t.phase == Phase::Pad).count().max(1);
+        let Some(t) = p.keypad.touches.iter_mut().find(|t| t.id == id) else { return };
+        let (dx, dy) = (x as f32 - t.last.0, y as f32 - t.last.1);
+        t.last = (x as f32, y as f32);
         let Some(g) = p.pad.as_mut() else { return };
         let now = Instant::now();
         if dx != 0.0 || dy != 0.0 {
@@ -1129,8 +952,9 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(p.hwnd), TIMER_TOUCH + id as usize);
         }
-        p.touches.retain(|t| t.id != id);
-        if p.touches.iter().any(|t| t.phase == Phase::Pad) {
+        p.keypad.touches.retain(|t| t.id != id);
+        p.kinds.remove(&id);
+        if p.keypad.touches.iter().any(|t| t.phase == Phase::Pad) {
             return;
         }
         let Some(g) = p.pad.take() else { return };
@@ -1160,7 +984,7 @@ impl App {
             }
         }
         // Shift или Ctrl на одно нажатие действуют и на щелчок (Shift+щелчок — выделение до места).
-        if clicked && self.mods.iter().any(|(_, s)| *s == ModState::Latched) {
+        if clicked && self.mods.list.iter().any(|(_, s)| *s == ModState::Latched) {
             self.release_latched();
             self.refresh();
         } else {
@@ -1240,28 +1064,26 @@ impl App {
             Action::Quit => unsafe {
                 let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+            // Плавающие панели вкл/выкл — только Android: на Windows панели и так окна.
+            Action::Floating => {}
         }
     }
 
     /// Включён ли Shift: с панели (на одно нажатие, фиксация, toggle) или на настоящей клавиатуре.
     fn shift_on(&self) -> bool {
-        self.mods.iter().any(|(vk, _)| keys::is_shift(*vk)) || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0
+        self.mods.shift_on() || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0
     }
 
     /// Действие из слоя Shift: оно уже «со Shift» по смыслу, поэтому наш Shift на это время
     /// отпускается. Shift на одно нажатие этим нажатием израсходован, зафиксированный — возвращается.
     fn run_shift_layer(&mut self, from: usize, actions: &[Action]) {
-        let ours: Vec<(u16, ModState)> = self.mods.iter().copied().filter(|(vk, _)| keys::is_shift(*vk)).collect();
+        let ours = self.mods.suspend_shift();
         for &(vk, _) in &ours {
             input::release(vk);
         }
-        self.mods.retain(|(vk, s)| !(keys::is_shift(*vk) && *s == ModState::Latched));
         self.run_actions(from, actions);
-        for &(vk, s) in &ours {
-            if s != ModState::Latched {
-                input::press(vk);
-            }
-        }
+        let ops = self.mods.restore_shift(&ours);
+        key_ops(&ops);
         self.refresh();
     }
 
@@ -1291,58 +1113,25 @@ impl App {
         }
     }
 
-    fn mod_state(&self, vk: u16) -> Option<ModState> {
-        self.mods.iter().find(|(k, _)| *k == vk).map(|(_, s)| *s)
-    }
-
-    fn set_mod(&mut self, vk: u16, state: Option<ModState>) {
-        self.mods.retain(|(k, _)| *k != vk);
-        if let Some(s) = state {
-            self.mods.push((vk, s));
-        }
-    }
-
     /// Касание — до следующей клавиши, быстрое второе касание — фиксация, ещё касание — выключить.
     fn sticky(&mut self, vk: u16) {
-        let now = Instant::now();
-        let window = Duration::from_millis(self.settings.double_tap_ms as u64);
-        let double = self.last_sticky.get(&vk).is_some_and(|t| now.duration_since(*t) < window);
-        self.last_sticky.insert(vk, now);
-        match self.mod_state(vk) {
-            None => {
-                input::press(vk);
-                self.set_mod(vk, Some(ModState::Latched));
-            }
-            Some(ModState::Latched) if double => self.set_mod(vk, Some(ModState::Locked)),
-            Some(_) => {
-                input::release(vk);
-                self.set_mod(vk, None);
-            }
-        }
+        let ops = self.mods.sticky(vk, now_ms(), self.settings.double_tap_ms);
+        key_ops(&ops);
     }
 
     fn toggle_mod(&mut self, vk: u16) {
-        if self.mod_state(vk).is_some() {
-            input::release(vk);
-            self.set_mod(vk, None);
-        } else {
-            input::press(vk);
-            self.set_mod(vk, Some(ModState::Toggled));
-        }
+        let ops = self.mods.toggle(vk);
+        key_ops(&ops);
     }
 
     fn release_latched(&mut self) {
-        for &(vk, s) in &self.mods {
-            if s == ModState::Latched {
-                input::release(vk);
-            }
-        }
-        self.mods.retain(|(_, s)| *s != ModState::Latched);
+        let ops = self.mods.release_latched();
+        key_ops(&ops);
     }
 
     /// Перечитывает раскладку и Shift и перерисовывает все панели.
     fn refresh(&mut self) {
-        let shift = self.mods.iter().any(|(vk, _)| keys::is_shift(*vk));
+        let shift = self.mods.shift_on();
         self.labels = Labels::read(Some(&self.labels), self.pid, shift);
         self.render_all();
     }
@@ -1371,14 +1160,14 @@ impl App {
 
     /// Раз в четверть секунды: сменилась ли раскладка, Shift, ушёл ли курсор с панели.
     fn poll(&mut self) {
-        let shift = self.mods.iter().any(|(vk, _)| keys::is_shift(*vk));
+        let shift = self.mods.shift_on();
         let labels = Labels::read(Some(&self.labels), self.pid, shift);
         let mut dirty = labels != self.labels;
         self.labels = labels;
         let mut cursor = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor) };
         for p in &mut self.panels {
-            if p.hover.is_some() && p.touches.is_empty() {
+            if p.hover.is_some() && p.keypad.touches.is_empty() {
                 let (w, h) = p.size();
                 let inside = (p.pos.0..p.pos.0 + w).contains(&cursor.x) && (p.pos.1..p.pos.1 + h).contains(&cursor.y);
                 if !inside {
@@ -1909,7 +1698,7 @@ impl App {
         }
         self.save();
         input::release_all();
-        self.mods.clear();
+        self.mods.list.clear();
         self.tray.remove();
     }
 }
@@ -2240,4 +2029,20 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Миллисекунды от запуска программы — время для движка (двойное касание, быстрый набор).
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Нажать или отпустить клавиши-модификаторы по-настоящему (SendInput).
+fn key_ops(ops: &[KeyOp]) {
+    for op in ops {
+        match *op {
+            KeyOp::Press(vk) => input::press(vk),
+            KeyOp::Release(vk) => input::release(vk),
+        }
+    }
 }

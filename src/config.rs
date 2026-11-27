@@ -97,6 +97,58 @@ pub struct Settings {
     /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
     pub pen_windows_gestures: bool,
     pub theme: Theme,
+    /// Только для Android: на Windows не используется (там языки — раскладки системы).
+    pub android: AndroidSettings,
+}
+
+/// Раздел `[android]` settings.toml: то, чего нет у Windows-версии.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AndroidSettings {
+    /// Языки клавиатуры по порядку: переключаются свайпом по пробелу и кнопкой `lang`.
+    pub langs: Vec<String>,
+    /// Высота рядов панели внизу экрана, проценты.
+    pub height: u32,
+    /// Плавающие панели вместо одной внизу во всю ширину.
+    pub floating: bool,
+    pub vibrate: bool,
+    /// В полях для чисел — панель `numpad`.
+    pub numpad_auto: bool,
+    /// Первая панель; пусто — как у значка у курсора (`caret_icon_panel`).
+    pub start_panel: String,
+    /// Панели поверх экрана: коснулись поля ввода — клавиатура появляется сама, ушли — прячется.
+    pub keyboard_on_focus: bool,
+}
+
+impl Default for AndroidSettings {
+    fn default() -> AndroidSettings {
+        AndroidSettings {
+            langs: vec!["EN".into(), "RU".into()],
+            height: 100,
+            floating: false,
+            vibrate: true,
+            numpad_auto: true,
+            start_panel: String::new(),
+            keyboard_on_focus: true,
+        }
+    }
+}
+
+impl AndroidSettings {
+    /// Языки без повторов и пустых, в верхнем регистре; хотя бы один.
+    pub fn lang_list(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for l in &self.langs {
+            let l = l.trim().to_uppercase();
+            if !l.is_empty() && !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        if out.is_empty() {
+            out.push("EN".into());
+        }
+        out
+    }
 }
 
 impl Default for Settings {
@@ -126,6 +178,7 @@ impl Default for Settings {
             caret_icon_size: 34.0,
             pen_windows_gestures: false,
             theme: Theme::default(),
+            android: AndroidSettings::default(),
         }
     }
 }
@@ -815,12 +868,15 @@ pub fn fingerprint(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
 const DEFAULT_SETTINGS: &str = include_str!("../defaults/settings.toml");
 const DEFAULT_PANELS: &[(&str, &str)] = &[
     ("keyboard.toml", include_str!("../defaults/panels/keyboard.toml")),
+    ("keyboard mini.toml", include_str!("../defaults/panels/keyboard mini.toml")),
     ("numpad.toml", include_str!("../defaults/panels/numpad.toml")),
     ("base.toml", include_str!("../defaults/panels/base.toml")),
     ("bitech-vs.toml", include_str!("../defaults/panels/bitech-vs.toml")),
     ("bitech-vp.toml", include_str!("../defaults/panels/bitech-vp.toml")),
     ("float.toml", include_str!("../defaults/panels/float.toml")),
 ];
+/// Картинки значков, на которые ссылаются панели по умолчанию.
+const DEFAULT_ICONS: &[(&str, &[u8])] = &[("microsoft-windows.svg", include_bytes!("../defaults/icons/microsoft-windows.svg"))];
 
 /// При первом запуске создаёт папку настроек с панелями по умолчанию.
 pub fn ensure_defaults(dir: &Path) -> std::io::Result<()> {
@@ -834,6 +890,15 @@ pub fn ensure_defaults(dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(&panels)?;
         for (name, text) in DEFAULT_PANELS {
             fs::write(panels.join(name), text)?;
+        }
+    }
+    // Значки дописываются и в старую папку настроек — не заменяя свои файлы.
+    let icons = dir.join("icons");
+    for (name, bytes) in DEFAULT_ICONS {
+        let path = icons.join(name);
+        if !path.exists() {
+            fs::create_dir_all(&icons)?;
+            fs::write(path, bytes)?;
         }
     }
     Ok(())
@@ -857,6 +922,24 @@ pub fn write_set(dir: &Path, name: &str, ids: &[String]) -> Result<(), String> {
     }
     let arr: toml_edit::Array = ids.iter().map(String::as_str).collect();
     doc["sets"][name] = toml_edit::value(arr);
+    fs::write(&path, doc.to_string()).map_err(|e| format!("settings.toml: {e}"))
+}
+
+/// Значения раздела `[android]` в settings.toml, не трогая остальное (и комментарии).
+/// `only_new` — записать только те, которых в файле ещё нет (перенос старых настроек).
+pub fn write_android(dir: &Path, values: &[(&str, toml_edit::Value)], only_new: bool) -> Result<(), String> {
+    let path = dir.join("settings.toml");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("settings.toml: {e}"))?;
+    if !doc.contains_key("android") {
+        doc["android"] = toml_edit::table();
+    }
+    for (k, v) in values {
+        if only_new && doc["android"].get(k).is_some() {
+            continue;
+        }
+        doc["android"][k] = toml_edit::Item::Value(v.clone());
+    }
     fs::write(&path, doc.to_string()).map_err(|e| format!("settings.toml: {e}"))
 }
 
@@ -914,6 +997,32 @@ mod tests {
             let def = convert_panel(name, f).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!def.keys.is_empty(), "{name}: нет кнопок");
         }
+    }
+
+    /// Раздел [android]: перенос не трогает уже заданное, обычная запись — меняет; комментарии остаются.
+    #[test]
+    fn write_android_section() {
+        let dir = std::env::temp_dir().join(format!("bk-android-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.toml"), "# мой\nfont = \"Comfortaa\"\n\n[android]\nheight = 120\n").unwrap();
+        write_android(&dir, &[("height", 90i64.into()), ("vibrate", false.into())], true).unwrap();
+        let s = load(&dir).settings;
+        assert_eq!((s.android.height, s.android.vibrate), (120, false));
+        write_android(&dir, &[("floating", true.into())], false).unwrap();
+        let text = fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(text.contains("# мой"));
+        assert!(load(&dir).settings.android.floating);
+        assert_eq!(load(&dir).settings.android.lang_list(), ["EN", "RU"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Свои настройки (папка из `BK_CONFIG`, например dist\config) читаются без ошибок.
+    #[test]
+    fn user_config_loads() {
+        let Ok(dir) = std::env::var("BK_CONFIG") else { return };
+        let loaded = load(Path::new(&dir));
+        assert!(loaded.errors.is_empty(), "{}", loaded.errors.join("\n"));
+        assert!(!loaded.panels.is_empty(), "{dir}: нет панелей");
     }
 
     #[test]

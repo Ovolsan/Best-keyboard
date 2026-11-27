@@ -2,21 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod action;
-mod app;
-mod autostart;
-mod config;
-mod editor;
-mod gesture;
-mod import;
-mod input;
-mod keys;
-mod panel;
-mod render;
-mod sound;
-mod tray;
-mod winutil;
-
+use best_keyboard::{app, editor, input};
 use std::path::PathBuf;
 
 /// Ключи запуска:

@@ -103,13 +103,16 @@ name = "best-keyboard"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "jni-sys 0.4.1",
  "resvg",
  "serde",
+ "tiny-skia",
  "toml",
  "toml_edit",
  "ttf-parser",
  "windows",
  "windows-numerics",
+ "winit",
 ]
 
 [[package]]

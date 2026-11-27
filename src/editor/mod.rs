@@ -3,10 +3,13 @@
 //! программа сразу перерисовывает настоящую панель на экране.
 
 mod doc;
+mod platform;
 
 use crate::config::{self, Color, Icon, Settings};
 use crate::action::{self, Action, Lang};
-use crate::{autostart, import, keys, sound, winutil};
+use crate::{icons, import, keys};
+#[cfg(windows)]
+use crate::{autostart, sound};
 use doc::{Act, EdKey, EdPanel, LayerSel, PLACES, PanelDoc, Slot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -18,17 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
 
 thread_local! {
     /// Раскладка, в которой редактор показывает символы клавиш: выбранного языка слоя (общий слой — английская).
     static PREVIEW: Cell<isize> = const { Cell::new(0) };
-    /// Раскладки Windows (язык и HKL) — для подсказки «что эта клавиша печатает в каждой раскладке».
+    /// Раскладки (язык и её номер в системе) — для подсказки «что эта клавиша печатает в каждой раскладке».
     static LAYOUTS: std::cell::RefCell<Vec<(String, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Мелкий шаг сдвига: стрелки и перетаскивание с Alt.
 const FINE_STEP: f32 = 0.05;
+#[cfg(windows)]
 const TITLE: &str = "Best keyboard — редактор";
 const SAVE_DELAY: Duration = Duration::from_millis(350);
 const UNDO_MERGE: Duration = Duration::from_millis(800);
@@ -40,6 +43,8 @@ pub struct Options {
     pub settings: bool,
 }
 
+/// Окно редактора на Windows: отдельный процесс (`--edit`), один на папку настроек.
+#[cfg(windows)]
 pub fn run(opts: Options) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -63,32 +68,65 @@ pub fn run(opts: Options) -> Result<(), String> {
         eframe::run_native(
             TITLE,
             options,
-            Box::new(move |cc| {
-                let glyphs = setup_fonts(&cc.egui_ctx);
-                square_style(&cc.egui_ctx);
-                Ok(Box::new(Editor::new(opts, glyphs)))
-            }),
+            Box::new(move |cc| Ok(Box::new(create(&cc.egui_ctx, opts)))),
         )
         .map_err(|e| e.to_string())
     }
 }
 
-/// Шрифты Windows: Segoe UI для текста, символы, и шрифт значков. Возвращает список значков.
+/// Шрифт значков из APK: его передаёт `crate::android` до открытия окна.
+#[cfg(target_os = "android")]
+pub fn android_icon_font() -> &'static std::sync::Mutex<Option<Vec<u8>>> {
+    &platform::ICON_FONT
+}
+
+/// Текст буфера обмена Android (его передаёт Java, когда окно получает фокус).
+#[cfg(target_os = "android")]
+pub fn android_clipboard() -> &'static std::sync::Mutex<Option<String>> {
+    &platform::CLIPBOARD
+}
+
+/// Приложения Android с ярлыком (для «Показывать с программами»): их передаёт Java при запуске.
+#[cfg(target_os = "android")]
+pub fn android_apps() -> &'static std::sync::Mutex<Vec<(String, String)>> {
+    &platform::APPS
+}
+
+/// Включена ли клавиатура в Android (её передаёт Java, когда окно показывается).
+#[cfg(target_os = "android")]
+pub fn android_ime_status() -> &'static std::sync::atomic::AtomicU8 {
+    &platform::IME_STATUS
+}
+
+/// Как позвать метод окна редактора на Java (ставит `crate::android` при запуске).
+#[cfg(target_os = "android")]
+pub fn android_call() -> &'static std::sync::OnceLock<platform::JavaCall> {
+    &platform::CALL
+}
+
+/// Редактор для окна eframe (на Windows — из `run`, на Android — из NativeActivity).
+pub fn create(ctx: &egui::Context, opts: Options) -> Editor {
+    let glyphs = setup_fonts(ctx);
+    square_style(ctx);
+    Editor::new(opts, glyphs)
+}
+
+/// Шрифты системы: текст, символы и шрифт значков. Возвращает список значков.
 fn setup_fonts(ctx: &egui::Context) -> Vec<char> {
-    let fonts = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    let files = platform::fonts();
     let mut defs = FontDefinitions::default();
-    let mut add = |name: &str, file: &str, family: FontFamily, first: bool| -> Option<Vec<u8>> {
-        let bytes = std::fs::read(fonts.join(file)).ok()?;
+    let mut add = |name: &str, bytes: Option<Vec<u8>>, family: FontFamily, first: bool| -> Option<Vec<u8>> {
+        let bytes = bytes?;
         defs.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes.clone())));
         let list = defs.families.entry(family).or_default();
         if first { list.insert(0, name.into()) } else { list.push(name.into()) }
         Some(bytes)
     };
-    add("segoe", "segoeui.ttf", FontFamily::Proportional, true);
-    add("symbols", "seguisym.ttf", FontFamily::Proportional, false);
-    add("emoji", "seguiemj.ttf", FontFamily::Proportional, false);
-    let icons = add("icons", "SegoeIcons.ttf", FontFamily::Name("icons".into()), true)
-        .or_else(|| add("icons", "segmdl2.ttf", FontFamily::Name("icons".into()), true));
+    add("text", files.text, FontFamily::Proportional, true);
+    for (n, bytes) in files.symbols.into_iter().enumerate() {
+        add(&format!("symbols{n}"), Some(bytes), FontFamily::Proportional, false);
+    }
+    let icons = add("icons", files.icons, FontFamily::Name("icons".into()), true);
     // Значки нужны и в подписях кнопок на холсте.
     if icons.is_some() {
         defs.families.entry(FontFamily::Proportional).or_default().push("icons".into());
@@ -159,7 +197,7 @@ enum Drag {
     Select { start: Pos2, base: Vec<usize> },
 }
 
-struct Editor {
+pub struct Editor {
     dir: PathBuf,
     tab: Tab,
     panel_list: Vec<(String, String)>,
@@ -190,17 +228,18 @@ struct Editor {
     shift_layer: bool,
     /// Правка слоя своей раскладки (язык "RU") вместо общего.
     layer_lang: Option<String>,
-    /// Раскладки Windows: язык и HKL.
+    /// Раскладки системы: язык и её номер (на Windows — HKL).
     layouts: Vec<(String, isize)>,
     /// Загруженные картинки-значки для холста.
     /// Картинки-значки: текстура и перекрашивается ли она в цвет подписи (одноцветный SVG).
     textures: HashMap<String, Option<(egui::TextureHandle, bool)>>,
     icon_filter: String,
     glyphs: Vec<char>,
-    apps: Vec<String>,
+    apps: Vec<(String, String)>,
     new_app: String,
     confirm_delete: bool,
     settings: SettingsDoc,
+    #[cfg_attr(not(windows), allow(dead_code))]
     autostart: Option<bool>,
 }
 
@@ -233,7 +272,7 @@ impl Editor {
             icon_target: IconTarget::Key(LayerSel::default()),
             shift_layer: false,
             layer_lang: None,
-            layouts: installed_layouts(),
+            layouts: platform::layouts(),
             textures: HashMap::new(),
             icon_filter: String::new(),
             glyphs,
@@ -356,7 +395,7 @@ impl Editor {
     }
 
     fn import(&mut self) {
-        let Some(path) = open_file_dialog("Импорт раскладки", "Раскладки TabletFriend и Comfort Keys", "*.yaml;*.yml;*.txt") else { return };
+        let Some(path) = platform::open_file_dialog("Импорт раскладки", "Раскладки TabletFriend и Comfort Keys", "*.yaml;*.yml;*.txt") else { return };
         match import::from_file(&path) {
             Ok(imp) => {
                 let id = (1..)
@@ -474,6 +513,46 @@ impl Drop for Editor {
     fn drop(&mut self) {
         self.flush();
         self.settings.flush();
+    }
+}
+
+impl Editor {
+    /// Открыть панель на вкладке «Панели» (Android: «Изменить эту панель…» при уже открытом редакторе).
+    pub fn open_panel(&mut self, id: &str) {
+        self.tab = Tab::Panels;
+        self.open(id);
+    }
+
+    /// Вкладка «Настройки» (Android: «Настройки…» из меню клавиатуры при уже открытом редакторе).
+    pub fn open_settings(&mut self) {
+        self.tab = Tab::Settings;
+    }
+
+    /// Кнопка «Назад» (Android): закрыть то, что открыто поверх, — меню, вопрос, окно значков,
+    /// запись сочетания. `false` — закрывать нечего, пора выйти из редактора.
+    pub fn back(&mut self, ctx: &egui::Context) -> bool {
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+        } else if self.confirm_delete {
+            self.confirm_delete = false;
+        } else if self.settings.confirm_reset {
+            self.settings.confirm_reset = false;
+        } else if self.icon_picker {
+            self.icon_picker = false;
+        } else if self.recording.is_some() {
+            self.recording = None;
+        } else {
+            // Выход: правки последних долей секунды ещё не записаны — записать сейчас.
+            if self.dirty_at.is_some() {
+                self.flush();
+            }
+            if self.settings.dirty_at.is_some() {
+                self.settings.flush();
+            }
+            return false;
+        }
+        ctx.request_repaint();
+        true
     }
 }
 
@@ -680,7 +759,7 @@ impl Editor {
                     self.open(&id);
                 }
                 if ui.button("Вставить кнопки").on_hover_text("Ctrl+V: кнопки, скопированные в этой или другой панели").clicked() {
-                    match winutil::clipboard_text() {
+                    match platform::clipboard_text() {
                         Some(text) => self.paste_keys(&text),
                         None => self.error = Some("В буфере обмена нет текста".into()),
                     }
@@ -757,19 +836,31 @@ impl Editor {
             return;
         }
 
-        egui::Panel::right("props").default_size(400.0).min_size(330.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                match self.selected.len() {
-                    0 => self.panel_props(ui),
-                    1 => self.key_props(ui),
-                    _ => self.multi_props(ui),
-                }
-            });
-        });
+        // Узкое окно (телефон): свойства — под холстом, а не колонкой справа.
+        let narrow = ui.available_width() < 700.0;
+        if narrow {
+            let h = ui.available_height();
+            egui::Panel::bottom("props_narrow").resizable(true).default_size(h * 0.55).min_size(h * 0.2).show(ui, |ui| self.props_panel(ui));
+        } else {
+            egui::Panel::right("props").default_size(400.0).min_size(330.0).show(ui, |ui| self.props_panel(ui));
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.weak("Тащите кнопку — переставить, уголок — размер. Новая кнопка — «+ Кнопка» или двойной щелчок по пустому месту. Несколько кнопок — Ctrl/Shift+щелчок или рамка по пустому месту, Ctrl+A — все. Del — удалить, Ctrl+D — копия. Сдвиг: стрелки — на 0,05, Shift+стрелки — на шаг сетки, перетаскивание с Alt — без сетки.");
+            if narrow {
+                ui.weak("Тащите кнопку — переставить, уголок — размер, двойное касание по пустому месту — новая кнопка.");
+            } else {
+                ui.weak("Тащите кнопку — переставить, уголок — размер. Новая кнопка — «+ Кнопка» или двойной щелчок по пустому месту. Несколько кнопок — Ctrl/Shift+щелчок или рамка по пустому месту, Ctrl+A — все. Del — удалить, Ctrl+D — копия. Сдвиг: стрелки — на 0,05, Shift+стрелки — на шаг сетки, перетаскивание с Alt — без сетки.");
+            }
             self.canvas(ui);
+        });
+    }
+
+    /// Свойства: панели (ничего не выбрано), кнопки или нескольких кнопок.
+    fn props_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| match self.selected.len() {
+            0 => self.panel_props(ui),
+            1 => self.key_props(ui),
+            _ => self.multi_props(ui),
         });
     }
 
@@ -1090,7 +1181,7 @@ impl Editor {
 
         ui.add_space(10.0);
         ui.heading("Показывать с программами");
-        ui.weak("Панель сама появится, когда активна одна из программ, и спрячется, когда вы перейдёте в другую. Можно писать с *: *photoshop*");
+        ui.weak("Панель сама появится, когда активна одна из программ, и спрячется, когда вы перейдёте в другую. Можно писать с *: *photoshop*. Windows — имя exe, Android — пакет приложения (нужна стрелка тачпада); в одном списке можно держать оба.");
         let mut remove = None;
         for (i, app) in p.apps.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -1104,20 +1195,20 @@ impl Editor {
             p.apps.remove(i);
         }
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text("krita.exe").desired_width(150.0));
+            ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text(platform::APP_HINT).desired_width(150.0));
             if ui.button("Добавить").clicked() && !self.new_app.trim().is_empty() {
                 p.apps.push(self.new_app.trim().to_lowercase());
                 self.new_app.clear();
             }
-            let resp = egui::ComboBox::from_id_salt("running").selected_text("Запущенные ▾").show_ui(ui, |ui| {
-                for a in &self.apps {
-                    if ui.selectable_label(false, a).clicked() && !p.apps.contains(a) {
-                        p.apps.push(a.clone());
+            let resp = egui::ComboBox::from_id_salt("running").selected_text(platform::APPS_LABEL).show_ui(ui, |ui| {
+                for (shown, value) in &self.apps {
+                    if ui.selectable_label(false, shown).clicked() && !p.apps.contains(value) {
+                        p.apps.push(value.clone());
                     }
                 }
             });
             if resp.response.clicked() {
-                self.apps = winutil::running_apps();
+                self.apps = platform::running_apps();
             }
         });
     }
@@ -1605,8 +1696,9 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.label("Поиск:");
                 ui.add(egui::TextEdit::singleline(&mut self.icon_filter).hint_text("копировать, copy, стрелка, E8C8").desired_width(260.0));
-                if ui.button("Своя картинка…").on_hover_text("SVG, PNG, JPG, ICO, BMP — файл скопируется в папку icons настроек. Одноцветный SVG-значок окрашивается цветом подписи").clicked()
-                    && let Some(path) = open_file_dialog("Своя картинка для значка", "Картинки", "*.svg;*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif")
+                if platform::HAS_FILE_DIALOG
+                    && ui.button("Своя картинка…").on_hover_text("SVG, PNG, JPG, ICO, BMP — файл скопируется в папку icons настроек. Одноцветный SVG-значок окрашивается цветом подписи").clicked()
+                    && let Some(path) = platform::open_file_dialog("Своя картинка для значка", "Картинки", "*.svg;*.png;*.jpg;*.jpeg;*.ico;*.bmp;*.gif")
                 {
                     match import_icon_file(&self.dir, &path) {
                         Ok(rel) => chosen = Some(rel),
@@ -1694,24 +1786,31 @@ impl Editor {
         self.icon_picker = open;
     }
 
+    /// Автозапуск вместе с Windows (на Android клавиатура и так всегда под рукой).
+    #[cfg(windows)]
+    fn autostart_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Автозапуск");
+        let on = *self.autostart.get_or_insert_with(autostart::enabled);
+        let mut want = on;
+        ui.checkbox(&mut want, "Запускать Best keyboard при входе в Windows (через планировщик задач, без запроса UAC)");
+        if want != on {
+            let res = if want {
+                std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| autostart::enable(&exe, &self.dir))
+            } else {
+                autostart::disable()
+            };
+            match res {
+                Ok(()) => self.autostart = Some(want),
+                Err(e) => self.error = Some(format!("Автозапуск: {e}")),
+            }
+        }
+        ui.add_space(12.0);
+    }
+
     fn sets_tab(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Автозапуск");
-            let on = *self.autostart.get_or_insert_with(autostart::enabled);
-            let mut want = on;
-            ui.checkbox(&mut want, "Запускать Best keyboard при входе в Windows (через планировщик задач, без запроса UAC)");
-            if want != on {
-                let res = if want {
-                    std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| autostart::enable(&exe, &self.dir))
-                } else {
-                    autostart::disable()
-                };
-                match res {
-                    Ok(()) => self.autostart = Some(want),
-                    Err(e) => self.error = Some(format!("Автозапуск: {e}")),
-                }
-            }
-            ui.add_space(12.0);
+            #[cfg(windows)]
+            self.autostart_ui(ui);
             ui.heading("Наборы панелей");
             ui.weak("Набор показывает отмеченные панели и прячет остальные (кроме закреплённых). Включается из меню «Наборы» или кнопкой с действием set:Имя.");
             ui.add_space(6.0);
@@ -1998,6 +2097,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("lang:prev", "Предыдущий язык"),
     ("lang:en", "Конкретный язык (en, ru, uk…)"),
     ("panels", "Спрятать / вернуть панели"),
+    ("floating", "Плавающие панели вкл/выкл (Android)"),
     ("menu", "Меню программы"),
     ("move", "Перетаскивать панель (для долгого)"),
     ("edit", "Открыть редактор этой панели"),
@@ -2090,29 +2190,14 @@ fn face_text(k: &EdKey, sel: &LayerSel) -> String {
     label.cloned().unwrap_or_else(|| tap.map(|(a, from)| act_text(a, held_shift(sel, &from))).unwrap_or_default())
 }
 
-/// Раскладки Windows: язык ("RU") и HKL, по одной на язык.
-fn installed_layouts() -> Vec<(String, isize)> {
-    let mut list = [HKL::default(); 32];
-    let n = unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize;
-    let mut out: Vec<(String, isize)> = Vec::new();
-    for h in &list[..n] {
-        let name = keys::lang_name(*h);
-        if !out.iter().any(|(l, _)| *l == name) {
-            out.push((name, h.0 as isize));
-        }
-    }
-    out
-}
-
 /// Символ клавиши в раскладке предпросмотра (с Shift или без); `None` — служебная клавиша или раскладки нет.
 fn preview_char(vk: u16, shift: bool) -> Option<String> {
     let h = PREVIEW.get();
     if h == 0 || !keys::is_char_key(vk) || keys::name_label(vk).is_some() {
         return None;
     }
-    let labels = keys::Labels { hkl: HKL(h as *mut _), shift, caps: false, lang: String::new() };
     // Как на панели: без Shift — строчная, с Shift — заглавная или знак.
-    Some(labels.key(vk))
+    Some(platform::layout_char(h, vk, shift))
 }
 
 /// Что шаг-клавиша (или Shift+клавиша) печатает в каждой раскладке Windows и есть ли в нём Shift;
@@ -2128,10 +2213,7 @@ fn layout_variants(step: &str) -> (bool, Vec<(String, String)>) {
     let variants = LAYOUTS.with_borrow(|layouts| {
         layouts
             .iter()
-            .map(|(lang, h)| {
-                let labels = keys::Labels { hkl: HKL(*h as *mut _), shift, caps: false, lang: String::new() };
-                (lang.clone(), labels.key(*vk))
-            })
+            .map(|(lang, h)| (lang.clone(), platform::layout_char(*h, *vk, shift)))
             .collect()
     });
     (shift, variants)
@@ -2181,6 +2263,7 @@ fn pretty(step: &str) -> String {
         Ok(Action::Edit) => "✎".into(),
         Ok(Action::Scale(_)) => "🔍".into(),
         Ok(Action::Quit) => "⏻".into(),
+        Ok(Action::Floating) => "⧉".into(),
         Ok(Action::Wait(ms)) => format!("⏱{ms}"),
         Ok(Action::Run(c)) => format!("▶ {c}"),
         Ok(Action::PanelToggle(id) | Action::PanelShow(id) | Action::PanelHide(id) | Action::Switch(id) | Action::Set(id)) => id,
@@ -2283,31 +2366,6 @@ const LOWER: &[(&str, &str)] = &[
     ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"),
 ];
 
-/// Стандартное окно Windows «Открыть файл»: заголовок, название фильтра и маски (`*.png;*.jpg`).
-fn open_file_dialog(title: &str, filter_name: &str, filter: &str) -> Option<PathBuf> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
-    use windows::core::{HSTRING, PCWSTR, w};
-    let (title, name, spec) = (HSTRING::from(title), HSTRING::from(filter_name), HSTRING::from(filter));
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let filters = [
-            COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) },
-            COMDLG_FILTERSPEC { pszName: w!("Все файлы"), pszSpec: w!("*.*") },
-        ];
-        dlg.SetFileTypes(&filters).ok()?;
-        let _ = dlg.SetTitle(&title);
-        dlg.Show(None).ok()?;
-        let item = dlg.GetResult().ok()?;
-        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = name.to_string().ok();
-        CoTaskMemFree(Some(name.0 as *const _));
-        path.map(PathBuf::from)
-    }
-}
-
 /// Копирует картинку в папку `icons` настроек и возвращает путь для поля `icon` (`icons/имя.png`).
 fn import_icon_file(dir: &Path, src: &Path) -> Result<String, String> {
     let icons = dir.join("icons");
@@ -2367,10 +2425,10 @@ fn draw_icon_egui(
                 .entry(path.clone())
                 .or_insert_with(|| {
                     // Одноцветный SVG — белым, а цвет даёт оттенок при рисовании (как у значков шрифта).
-                    let ((w, h, px), tinted) = if winutil::is_svg(&path) {
-                        winutil::svg_rgba(&dir.join(&path), 256.0, 256.0, Some([255, 255, 255]))?
+                    let ((w, h, px), tinted) = if icons::is_svg(&path) {
+                        icons::svg_rgba(&dir.join(&path), 256.0, 256.0, Some([255, 255, 255]))?
                     } else {
-                        (winutil::load_rgba(&dir.join(&path))?, false)
+                        (icons::load_rgba(&dir.join(&path))?, false)
                     };
                     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
                     // С mip-уровнями: крупная картинка на маленькой кнопке сжимается без «лесенки».
@@ -2456,8 +2514,22 @@ struct SettingsDoc {
     error: Option<String>,
     sets: Vec<(String, Vec<String>)>,
     new_set: String,
+    /// Когда файл менялся в последний раз (записан нами или прочитан): поменяли снаружи — перечитать.
+    mtime: Option<std::time::SystemTime>,
+    /// Языки Android строкой «EN, RU» — как их набирают.
+    #[cfg(not(windows))]
+    langs_text: String,
+    /// Поле «Попробуйте здесь» (Android).
+    try_text: String,
+    /// Спросить, прежде чем вернуть стандартные панели (Android).
+    confirm_reset: bool,
     /// Проигрыватель для кнопки ▶ (держится, пока звучит).
+    #[cfg(windows)]
     preview: Option<sound::Player>,
+}
+
+fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl SettingsDoc {
@@ -2470,7 +2542,25 @@ impl SettingsDoc {
             (Err(e), _) => (DocumentMut::new(), Settings::default(), Some(format!("settings.toml: {e}"))),
         };
         let sets = values.sets.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let mut s = SettingsDoc { path, doc, values, last: None, dirty_at: None, error, sets, new_set: String::new(), preview: None };
+        #[cfg(not(windows))]
+        let langs_text = values.android.langs.join(", ");
+        let mut s = SettingsDoc {
+            mtime: mtime(&path),
+            path,
+            doc,
+            values,
+            last: None,
+            dirty_at: None,
+            error,
+            sets,
+            new_set: String::new(),
+            #[cfg(not(windows))]
+            langs_text,
+            try_text: String::new(),
+            confirm_reset: false,
+            #[cfg(windows)]
+            preview: None,
+        };
         s.last = Some(s.render());
         s
     }
@@ -2532,6 +2622,20 @@ impl SettingsDoc {
             d["theme"][k] = toml_edit::value(hex(color32(c)));
         }
         d["theme"]["radius"] = toml_edit::value(((t.radius as f64) * 100.0).round() / 100.0);
+        // [android] — на Android всегда, на Windows — только если раздел уже есть в файле.
+        if cfg!(not(windows)) || d.contains_key("android") {
+            if !d.contains_key("android") {
+                d["android"] = toml_edit::table();
+            }
+            let a = &v.android;
+            d["android"]["langs"] = toml_edit::value(a.langs.iter().map(String::as_str).collect::<toml_edit::Array>());
+            d["android"]["height"] = toml_edit::value(a.height as i64);
+            d["android"]["floating"] = toml_edit::value(a.floating);
+            d["android"]["vibrate"] = toml_edit::value(a.vibrate);
+            d["android"]["numpad_auto"] = toml_edit::value(a.numpad_auto);
+            d["android"]["start_panel"] = toml_edit::value(a.start_panel.as_str());
+            d["android"]["keyboard_on_focus"] = toml_edit::value(a.keyboard_on_focus);
+        }
         // Наборы: таблица целиком из списка в редакторе.
         let mut sets = toml_edit::Table::new();
         for (name, ids) in &self.sets {
@@ -2548,6 +2652,15 @@ impl SettingsDoc {
     }
 
     fn track(&mut self) {
+        // Файл поменяли снаружи (клавиатура — плавающий режим, копирование настроек), а своих
+        // несохранённых правок нет: перечитать, иначе следующее сохранение затрёт чужое.
+        if self.dirty_at.is_none() && mtime(&self.path) != self.mtime {
+            let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let try_text = std::mem::take(&mut self.try_text);
+            *self = SettingsDoc::load(&dir);
+            self.try_text = try_text;
+            return;
+        }
         let text = self.render();
         if self.last.as_ref() != Some(&text) {
             self.last = Some(text);
@@ -2562,7 +2675,10 @@ impl SettingsDoc {
         let Some(text) = self.last.clone() else { return };
         match toml::from_str::<Settings>(&text) {
             Ok(_) => match std::fs::write(&self.path, &text) {
-                Ok(()) => self.error = None,
+                Ok(()) => {
+                    self.error = None;
+                    self.mtime = mtime(&self.path);
+                }
                 Err(e) => self.error = Some(format!("settings.toml: {e}")),
             },
             Err(e) => self.error = Some(format!("settings.toml не сохранён: {e}")),
@@ -2570,8 +2686,13 @@ impl SettingsDoc {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)], dir: &Path) {
+        // Папка нужна только проигрывателю своих WAV (Windows).
+        #[cfg(not(windows))]
+        let _ = dir;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                #[cfg(not(windows))]
+                self.android_ui(ui, panels, dir);
                 let v = &mut self.values;
                 ui.heading("Жесты");
                 egui::Grid::new("gestures").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -2599,13 +2720,18 @@ impl SettingsDoc {
                     ui.label("Круг засчитывается от");
                     ui.add(egui::Slider::new(&mut v.circle_degrees, 180.0..=540.0).suffix("°"));
                     ui.end_row();
-                    ui.label("Перетаскивание панелей");
-                    ui.checkbox(&mut v.snap, "прилипать к краям экрана и других панелей");
-                    ui.end_row();
-                    ui.label("Жесты пера Windows на панелях");
-                    ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
-                    ui.end_row();
+                    #[cfg(windows)]
+                    {
+                        ui.label("Перетаскивание панелей");
+                        ui.checkbox(&mut v.snap, "прилипать к краям экрана и других панелей");
+                        ui.end_row();
+                        ui.label("Жесты пера Windows на панелях");
+                        ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
+                        ui.end_row();
+                    }
                 });
+                // Значок у курсора: на Android — при панелях поверх экрана (служба стрелки).
+                {
                 ui.add_space(12.0);
                 ui.heading("Значок у текстового курсора");
                 ui.weak("Когда курсор встаёт в поле ввода, рядом появляется значок клавиатуры; касание открывает выбранную панель.");
@@ -2631,6 +2757,7 @@ impl SettingsDoc {
                     ui.checkbox(&mut v.caret_panel_near, "ставить под курсором");
                     ui.end_row();
                 });
+                }
                 ui.add_space(12.0);
                 ui.heading("Звук нажатий");
                 egui::Grid::new("sound").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -2640,14 +2767,16 @@ impl SettingsDoc {
                     ui.label("Громкость");
                     ui.add(egui::Slider::new(&mut v.sound_volume, 0..=100).suffix("%"));
                     ui.end_row();
+                    #[cfg(windows)]
                     let mut play = None;
+                    #[cfg(windows)]
                     for (kind, file) in sound::Kind::ALL.into_iter().zip([&mut v.sound_key, &mut v.sound_delete, &mut v.sound_system]) {
                         ui.label(kind.title());
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(file).hint_text("встроенный щелчок").desired_width(170.0))
                                 .on_hover_text("Пусто — встроенный щелчок, none — без звука, или WAV-файл");
                             if ui.button("Обзор…").clicked()
-                                && let Some(path) = open_file_dialog("Звук нажатия", "Звуки WAV", "*.wav")
+                                && let Some(path) = platform::open_file_dialog("Звук нажатия", "Звуки WAV", "*.wav")
                             {
                                 *file = path.display().to_string();
                             }
@@ -2657,6 +2786,7 @@ impl SettingsDoc {
                         });
                         ui.end_row();
                     }
+                    #[cfg(windows)]
                     if let Some(kind) = play {
                         // Прежний проигрыватель останавливается раньше, чем создаётся новый.
                         drop(self.preview.take());
@@ -2709,6 +2839,105 @@ impl SettingsDoc {
                 ui.weak("Изменения применяются сразу ко всем панелям.");
             });
         });
+    }
+
+    /// Android: то, чего нет у Windows-версии, — включить клавиатуру в системе, языки, высота,
+    /// плавающие панели, вибрация, папка настроек.
+    #[cfg(not(windows))]
+    fn android_ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)], dir: &Path) {
+        ui.heading("Клавиатура Android");
+        let status = platform::ime_status();
+        ui.label(match status & 3 {
+            2 => "✔ Best keyboard включена и выбрана.",
+            1 => "Best keyboard включена — осталось выбрать её.",
+            _ => "Best keyboard ещё не включена в Android.",
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Включить в настройках Android…").clicked() {
+                platform::android_call(c"openImeSettings");
+            }
+            if ui.button("Выбрать Best keyboard…").clicked() {
+                platform::android_call(c"pickIme");
+            }
+        });
+        ui.label(if status & 4 != 0 {
+            "✔ Стрелка тачпада включена."
+        } else {
+            "Стрелка тачпада выключена: тачпад на панелях двигает стрелку и нажимает за вас, если включить «Best keyboard: стрелка тачпада» в специальных возможностях Android."
+        });
+        if status & 4 == 0 && ui.button("Включить стрелку тачпада…").clicked() {
+            platform::android_call(c"openAccessibility");
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.try_text).hint_text("Попробуйте здесь").desired_width(f32::INFINITY));
+        ui.add_space(8.0);
+        let v = &mut self.values.android;
+        egui::Grid::new("android").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Языки по порядку");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.langs_text).hint_text("EN, RU, UK").desired_width(200.0));
+            if r.changed() {
+                v.langs = self.langs_text.split([',', ';', ' ']).map(|l| l.trim().to_uppercase()).filter(|l| !l.is_empty()).collect();
+            }
+            r.on_hover_text(format!("Через запятую; есть {}. Переключаются свайпом по пробелу и кнопкой lang", keys::LANGS.join(", ")));
+            ui.end_row();
+            ui.label("Высота клавиатуры внизу");
+            ui.add(egui::Slider::new(&mut v.height, 50..=200).suffix("%"));
+            ui.end_row();
+            ui.label("Панели");
+            ui.checkbox(&mut v.floating, "плавающие: двигать по экрану, несколько сразу");
+            ui.end_row();
+            ui.label("Вибрация");
+            ui.checkbox(&mut v.vibrate, "при касании");
+            ui.end_row();
+            ui.label("Поле ввода");
+            ui.checkbox(&mut v.keyboard_on_focus, "открывать клавиатуру при касании (панели поверх экрана)");
+            ui.end_row();
+            ui.label("Поля для чисел");
+            ui.checkbox(&mut v.numpad_auto, "показывать панель «numpad»");
+            ui.end_row();
+            ui.label("Первая панель");
+            let caret = &self.values.caret_icon_panel;
+            let name_of = |id: &str| panels.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.to_string());
+            let auto = format!("как у значка ({})", name_of(caret));
+            let shown = if v.start_panel.is_empty() { auto.clone() } else { name_of(&v.start_panel) };
+            egui::ComboBox::from_id_salt("start_panel").selected_text(shown).show_ui(ui, |ui| {
+                ui.selectable_value(&mut v.start_panel, String::new(), auto);
+                for (id, n) in panels {
+                    ui.selectable_value(&mut v.start_panel, id.clone(), n);
+                }
+            });
+            ui.end_row();
+        });
+        ui.add_space(8.0);
+        ui.label("Папка настроек:");
+        ui.weak(dir.display().to_string());
+        ui.weak("Сюда можно положить settings.toml и папку panels с компьютера (по USB) — те же файлы, что у Windows-версии; значки — в icons, шрифты — в fonts.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Взять настройки из папки…").clicked() {
+                platform::android_call(c"importFolder");
+            }
+            if ui.button("Вернуть стандартные панели…").clicked() {
+                self.confirm_reset = true;
+            }
+        });
+        if self.confirm_reset {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_reset")).show(ui.ctx(), |ui| {
+                ui.heading("Вернуть стандартные панели?");
+                ui.label("settings.toml и панели с теми же именами, что у стандартных, заменятся стандартными. Свои панели с другими именами останутся.");
+                ui.horizontal(|ui| {
+                    if ui.button("Вернуть").clicked() {
+                        platform::android_call(c"resetDefaults");
+                        self.confirm_reset = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_reset = false;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_reset = false;
+            }
+        }
+        ui.add_space(12.0);
     }
 
     fn sets_ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)]) {

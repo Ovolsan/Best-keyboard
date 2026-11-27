@@ -1,7 +1,86 @@
 //! Имена клавиш, виртуальные коды и подписи на кнопках.
+//!
+//! Коды — виртуальные клавиши Windows (просто числа): файлы панелей общие для Windows и Android.
+//! Подпись буквы по раскладке системы — только на Windows (`Labels`), на Android — таблицы `char_for`.
 
+/// Коды клавиш с теми же именами, что в Windows (`VK_RETURN`…), но без самой Windows.
+pub mod vk {
+    #[allow(non_camel_case_types)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct VIRTUAL_KEY(pub u16);
+
+    pub const VK_BACK: VIRTUAL_KEY = VIRTUAL_KEY(0x08);
+    pub const VK_TAB: VIRTUAL_KEY = VIRTUAL_KEY(0x09);
+    pub const VK_RETURN: VIRTUAL_KEY = VIRTUAL_KEY(0x0D);
+    pub const VK_SHIFT: VIRTUAL_KEY = VIRTUAL_KEY(0x10);
+    pub const VK_CONTROL: VIRTUAL_KEY = VIRTUAL_KEY(0x11);
+    pub const VK_MENU: VIRTUAL_KEY = VIRTUAL_KEY(0x12);
+    pub const VK_PAUSE: VIRTUAL_KEY = VIRTUAL_KEY(0x13);
+    pub const VK_CAPITAL: VIRTUAL_KEY = VIRTUAL_KEY(0x14);
+    pub const VK_ESCAPE: VIRTUAL_KEY = VIRTUAL_KEY(0x1B);
+    pub const VK_SPACE: VIRTUAL_KEY = VIRTUAL_KEY(0x20);
+    pub const VK_PRIOR: VIRTUAL_KEY = VIRTUAL_KEY(0x21);
+    pub const VK_NEXT: VIRTUAL_KEY = VIRTUAL_KEY(0x22);
+    pub const VK_END: VIRTUAL_KEY = VIRTUAL_KEY(0x23);
+    pub const VK_HOME: VIRTUAL_KEY = VIRTUAL_KEY(0x24);
+    pub const VK_LEFT: VIRTUAL_KEY = VIRTUAL_KEY(0x25);
+    pub const VK_UP: VIRTUAL_KEY = VIRTUAL_KEY(0x26);
+    pub const VK_RIGHT: VIRTUAL_KEY = VIRTUAL_KEY(0x27);
+    pub const VK_DOWN: VIRTUAL_KEY = VIRTUAL_KEY(0x28);
+    pub const VK_SNAPSHOT: VIRTUAL_KEY = VIRTUAL_KEY(0x2C);
+    pub const VK_INSERT: VIRTUAL_KEY = VIRTUAL_KEY(0x2D);
+    pub const VK_DELETE: VIRTUAL_KEY = VIRTUAL_KEY(0x2E);
+    pub const VK_LWIN: VIRTUAL_KEY = VIRTUAL_KEY(0x5B);
+    pub const VK_RWIN: VIRTUAL_KEY = VIRTUAL_KEY(0x5C);
+    pub const VK_APPS: VIRTUAL_KEY = VIRTUAL_KEY(0x5D);
+    pub const VK_NUMPAD0: VIRTUAL_KEY = VIRTUAL_KEY(0x60);
+    pub const VK_NUMPAD7: VIRTUAL_KEY = VIRTUAL_KEY(0x67);
+    pub const VK_NUMPAD9: VIRTUAL_KEY = VIRTUAL_KEY(0x69);
+    pub const VK_MULTIPLY: VIRTUAL_KEY = VIRTUAL_KEY(0x6A);
+    pub const VK_ADD: VIRTUAL_KEY = VIRTUAL_KEY(0x6B);
+    pub const VK_SUBTRACT: VIRTUAL_KEY = VIRTUAL_KEY(0x6D);
+    pub const VK_DECIMAL: VIRTUAL_KEY = VIRTUAL_KEY(0x6E);
+    pub const VK_DIVIDE: VIRTUAL_KEY = VIRTUAL_KEY(0x6F);
+    pub const VK_F1: VIRTUAL_KEY = VIRTUAL_KEY(0x70);
+    pub const VK_F5: VIRTUAL_KEY = VIRTUAL_KEY(0x74);
+    pub const VK_F24: VIRTUAL_KEY = VIRTUAL_KEY(0x87);
+    pub const VK_NUMLOCK: VIRTUAL_KEY = VIRTUAL_KEY(0x90);
+    pub const VK_SCROLL: VIRTUAL_KEY = VIRTUAL_KEY(0x91);
+    pub const VK_LSHIFT: VIRTUAL_KEY = VIRTUAL_KEY(0xA0);
+    pub const VK_RSHIFT: VIRTUAL_KEY = VIRTUAL_KEY(0xA1);
+    pub const VK_LCONTROL: VIRTUAL_KEY = VIRTUAL_KEY(0xA2);
+    pub const VK_RCONTROL: VIRTUAL_KEY = VIRTUAL_KEY(0xA3);
+    pub const VK_LMENU: VIRTUAL_KEY = VIRTUAL_KEY(0xA4);
+    pub const VK_RMENU: VIRTUAL_KEY = VIRTUAL_KEY(0xA5);
+    pub const VK_VOLUME_MUTE: VIRTUAL_KEY = VIRTUAL_KEY(0xAD);
+    pub const VK_VOLUME_DOWN: VIRTUAL_KEY = VIRTUAL_KEY(0xAE);
+    pub const VK_VOLUME_UP: VIRTUAL_KEY = VIRTUAL_KEY(0xAF);
+    pub const VK_MEDIA_NEXT_TRACK: VIRTUAL_KEY = VIRTUAL_KEY(0xB0);
+    pub const VK_MEDIA_PREV_TRACK: VIRTUAL_KEY = VIRTUAL_KEY(0xB1);
+    pub const VK_MEDIA_STOP: VIRTUAL_KEY = VIRTUAL_KEY(0xB2);
+    pub const VK_MEDIA_PLAY_PAUSE: VIRTUAL_KEY = VIRTUAL_KEY(0xB3);
+    pub const VK_OEM_1: VIRTUAL_KEY = VIRTUAL_KEY(0xBA);
+    pub const VK_OEM_PLUS: VIRTUAL_KEY = VIRTUAL_KEY(0xBB);
+    pub const VK_OEM_COMMA: VIRTUAL_KEY = VIRTUAL_KEY(0xBC);
+    pub const VK_OEM_MINUS: VIRTUAL_KEY = VIRTUAL_KEY(0xBD);
+    pub const VK_OEM_PERIOD: VIRTUAL_KEY = VIRTUAL_KEY(0xBE);
+    pub const VK_OEM_2: VIRTUAL_KEY = VIRTUAL_KEY(0xBF);
+    pub const VK_OEM_3: VIRTUAL_KEY = VIRTUAL_KEY(0xC0);
+    pub const VK_OEM_4: VIRTUAL_KEY = VIRTUAL_KEY(0xDB);
+    pub const VK_OEM_5: VIRTUAL_KEY = VIRTUAL_KEY(0xDC);
+    pub const VK_OEM_6: VIRTUAL_KEY = VIRTUAL_KEY(0xDD);
+    pub const VK_OEM_7: VIRTUAL_KEY = VIRTUAL_KEY(0xDE);
+    pub const VK_OEM_102: VIRTUAL_KEY = VIRTUAL_KEY(0xE2);
+}
+
+use vk::*;
+#[cfg(windows)]
 use windows::Win32::Globalization::LCIDToLocaleName;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC, MapVirtualKeyExW, ToUnicodeEx,
+};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// Разбирает имя клавиши: `ctrl`, `f5`, `a`, `с` (русская буква — та же физическая клавиша), `vk:233`.
@@ -233,6 +312,7 @@ pub fn short_modifier(vk: u16) -> &'static str {
 }
 
 /// Что сейчас влияет на подписи букв: раскладка активного окна, Shift и Caps Lock.
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Labels {
     pub hkl: HKL,
@@ -241,6 +321,7 @@ pub struct Labels {
     pub lang: String,
 }
 
+#[cfg(windows)]
 impl Labels {
     /// Читает раскладку активного окна. Если активно наше окно (меню), раскладка не меняется.
     pub fn read(prev: Option<&Labels>, own_pid: u32, shift_latched: bool) -> Labels {
@@ -294,7 +375,28 @@ impl Labels {
     }
 }
 
+/// Подписи кнопок в общем движке — по раскладке активного окна Windows.
+#[cfg(windows)]
+impl crate::engine::Layout for Labels {
+    fn lang(&self) -> &str {
+        &self.lang
+    }
+
+    fn shift(&self) -> bool {
+        self.shift
+    }
+
+    fn key(&self, vk: u16, shift: bool) -> String {
+        if shift == self.shift {
+            Labels::key(self, vk)
+        } else {
+            Labels { shift, ..self.clone() }.key(vk)
+        }
+    }
+}
+
 /// «RU», «EN», «UK» — по языку раскладки.
+#[cfg(windows)]
 pub fn lang_name(hkl: HKL) -> String {
     let lcid = (hkl.0 as usize & 0xFFFF) as u32;
     let mut buf = [0u16; 85];
@@ -304,6 +406,93 @@ pub fn lang_name(hkl: HKL) -> String {
     }
     let name = String::from_utf16_lossy(&buf[..n as usize - 1]);
     name.split('-').next().unwrap_or("??").to_uppercase()
+}
+
+// --- Раскладки без Windows -----------------------------------------------------------------------
+//
+// На Android раскладка — сама клавиатура, поэтому символ клавиши берётся из таблиц:
+// что печатает физическая клавиша в EN, RU и UK, без Shift и с Shift.
+
+/// Языки, для которых есть таблицы.
+pub const LANGS: [&str; 3] = ["EN", "RU", "UK"];
+
+const RU_ROW: &str = "йцукенгшщзфывапролдячсмить";
+const UK_ROW: &str = "йцукенгшщзфівапролдячсмить";
+const EN_ROW: &str = "qwertyuiopasdfghjklzxcvbnm";
+
+/// Символ клавиши в раскладке `lang` (EN, RU, UK); `None` — клавиша ничего не печатает.
+pub fn char_for(vk: u16, lang: &str, shift: bool, caps: bool) -> Option<String> {
+    let v = VIRTUAL_KEY(vk);
+    if v == VK_SPACE {
+        return Some(" ".into());
+    }
+    if (VK_NUMPAD0.0..=VK_NUMPAD0.0 + 9).contains(&vk) {
+        return Some(((b'0' + (vk - VK_NUMPAD0.0) as u8) as char).to_string());
+    }
+    let pad = match v {
+        VK_ADD => Some("+"),
+        VK_SUBTRACT => Some("-"),
+        VK_MULTIPLY => Some("*"),
+        VK_DIVIDE => Some("/"),
+        VK_DECIMAL => Some("."),
+        _ => None,
+    };
+    if let Some(p) = pad {
+        return Some(p.into());
+    }
+    let lang = lang.to_uppercase();
+    let (cyr, uk) = (lang == "RU" || lang == "UK", lang == "UK");
+    if (0x41..=0x5A).contains(&vk) {
+        let i = EN_ROW.find((vk as u8 + 32) as char)?;
+        let c = if cyr { (if uk { UK_ROW } else { RU_ROW }).chars().nth(i)? } else { (vk as u8 + 32) as char };
+        return Some(if shift ^ caps { c.to_uppercase().collect() } else { c.to_string() });
+    }
+    if (0x30..=0x39).contains(&vk) {
+        let d = (vk - 0x30) as usize;
+        if !shift {
+            return Some(((vk as u8) as char).to_string());
+        }
+        let row = if cyr { ")!\"№;%:?*(" } else { ")!@#$%^&*(" };
+        return row.chars().nth(d).map(|c| c.to_string());
+    }
+    let pair = if cyr {
+        match v {
+            VK_OEM_1 => "жЖ",
+            VK_OEM_PLUS => "=+",
+            VK_OEM_COMMA => "бБ",
+            VK_OEM_MINUS => "-_",
+            VK_OEM_PERIOD => "юЮ",
+            VK_OEM_2 => ".,",
+            VK_OEM_3 => if uk { "'₴" } else { "ёЁ" },
+            VK_OEM_4 => "хХ",
+            VK_OEM_5 => if uk { "ґҐ" } else { "\\/" },
+            VK_OEM_6 => if uk { "їЇ" } else { "ъЪ" },
+            VK_OEM_7 => if uk { "єЄ" } else { "эЭ" },
+            VK_OEM_102 => "\\/",
+            _ => return None,
+        }
+    } else {
+        match v {
+            VK_OEM_1 => ";:",
+            VK_OEM_PLUS => "=+",
+            VK_OEM_COMMA => ",<",
+            VK_OEM_MINUS => "-_",
+            VK_OEM_PERIOD => ".>",
+            VK_OEM_2 => "/?",
+            VK_OEM_3 => "`~",
+            VK_OEM_4 => "[{",
+            VK_OEM_5 | VK_OEM_102 => "\\|",
+            VK_OEM_6 => "]}",
+            VK_OEM_7 => "'\"",
+            _ => return None,
+        }
+    };
+    let mut it = pair.chars();
+    let (lower, upper) = (it.next()?, it.next()?);
+    // Буквы на знаковых клавишах (ж, х, ё…) тоже слушаются Caps Lock.
+    let letter = lower.is_alphabetic() && lower.to_uppercase().next() == Some(upper);
+    let up = if letter { shift ^ caps } else { shift };
+    Some(if up { upper } else { lower }.to_string())
 }
 
 #[cfg(test)]
@@ -321,6 +510,20 @@ mod tests {
         assert_eq!(parse("vk:233"), Some(233));
         assert_eq!(parse("["), Some(VK_OEM_4.0));
         assert_eq!(parse("неизвестно"), None);
+    }
+
+    #[test]
+    fn layout_tables() {
+        assert_eq!(char_for(b'Q' as u16, "EN", false, false).as_deref(), Some("q"));
+        assert_eq!(char_for(b'Q' as u16, "RU", true, false).as_deref(), Some("Й"));
+        assert_eq!(char_for(b'Q' as u16, "RU", true, true).as_deref(), Some("й"));
+        assert_eq!(char_for(b'S' as u16, "UK", false, false).as_deref(), Some("і"));
+        assert_eq!(char_for(b'2' as u16, "RU", true, false).as_deref(), Some("\""));
+        assert_eq!(char_for(b'3' as u16, "RU", true, false).as_deref(), Some("№"));
+        assert_eq!(char_for(VK_OEM_3.0, "RU", false, true).as_deref(), Some("Ё"));
+        assert_eq!(char_for(VK_OEM_2.0, "RU", true, false).as_deref(), Some(","));
+        assert_eq!(char_for(VK_OEM_6.0, "UK", true, false).as_deref(), Some("Ї"));
+        assert_eq!(char_for(VK_ESCAPE.0, "EN", false, false), None);
     }
 
     #[test]

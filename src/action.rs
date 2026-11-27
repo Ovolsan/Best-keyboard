@@ -44,6 +44,8 @@ pub enum Action {
     /// Перетаскивать панель (для долгого нажатия).
     Move,
     Quit,
+    /// Плавающие панели вкл/выкл (Android: панели поверх экрана или одна внизу во всю ширину).
+    Floating,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +104,7 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("menu", None) => Action::Menu,
         ("move", None) => Action::Move,
         ("quit", None) => Action::Quit,
+        ("floating", None) => Action::Floating,
         (_, None) => match combo(t) {
             Ok(vks) => Action::Keys(vks),
             // Один знак, которого нет на клавишах («@», «№», «~»), печатается как текст — в любой раскладке.
@@ -156,7 +159,7 @@ fn combo(s: &str) -> Result<Vec<u16>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    use crate::keys::vk::*;
 
     #[test]
     fn combos() {
@@ -189,6 +192,7 @@ mod tests {
         assert_eq!(parse("hide"), Ok(Action::HideSelf));
         assert_eq!(parse("hide:base"), Ok(Action::PanelHide("base".into())));
         assert_eq!(parse("panels"), Ok(Action::TogglePanels));
+        assert_eq!(parse("floating"), Ok(Action::Floating));
         assert_eq!(parse("lang"), Ok(Action::Language(Lang::Next)));
         assert_eq!(parse("lang:prev"), Ok(Action::Language(Lang::Prev)));
         assert_eq!(parse("scale:+"), Ok(Action::Scale(ScaleTo::Step(1.15))));
