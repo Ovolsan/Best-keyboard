@@ -3,6 +3,7 @@ name = "best-keyboard"
 version = "0.2.0"
 edition = "2024"
 description = "Экранная клавиатура и панели кнопок для Windows со свайпами"
+license = "GPL-3.0-only"
 
 [features]
 default = ["elevate"]
