@@ -126,6 +126,9 @@ public final class KeyboardView extends View {
             return;
         }
         computeLayout(w);
+        // Отступы окна — самые свежие: при первом показе окна клавиатуры они приходят позже мерки.
+        WindowInsets in = getRootWindowInsets();
+        if (in != null) bottomInset = navInset(in);
         int h = (int) Math.ceil(Math.max(def.rows, 1) * unitY + 2 * pad) + bottomInset;
         setMeasuredDimension(w, h);
     }
@@ -173,12 +176,28 @@ public final class KeyboardView extends View {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets in) {
-        int b = Build.VERSION.SDK_INT >= 30 ? in.getInsets(WindowInsets.Type.navigationBars()).bottom : in.getSystemWindowInsetBottom();
+        int b = navInset(in);
         if (b != bottomInset) {
             bottomInset = b;
             requestLayout();
         }
         return in;
+    }
+
+    /**
+     * Панель, добавленная в уже показанное окно (numpad для числового поля, смена панели), отступов
+     * сама не получает до следующей раскладки окна — и ложилась под кнопки навигации. Взять их сразу.
+     */
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        WindowInsets in = getRootWindowInsets();
+        if (in != null) onApplyWindowInsets(in);
+        requestApplyInsets();
+    }
+
+    private static int navInset(WindowInsets in) {
+        return Build.VERSION.SDK_INT >= 30 ? in.getInsets(WindowInsets.Type.navigationBars()).bottom : in.getSystemWindowInsetBottom();
     }
 
     /** Размер «ячейки» для шрифтов и порогов жестов. */
