@@ -138,6 +138,20 @@ final class Keyboard implements KeyboardView.Host {
         if (floats.removeAll(ids)) saveFloats();
     }
 
+    /**
+     * Пора перечитать настройки: поменялись файлы или сама папка (дали доступ к «Apps data» —
+     * настройки переехали туда).
+     */
+    private boolean stale() {
+        File d = Storage.configDir(ctx);
+        if (!d.equals(dir)) {
+            dir = d;
+            Storage.ensureDefaults(ctx, dir);
+            return true;
+        }
+        return !Storage.fingerprint(dir).equals(fingerprint);
+    }
+
     /** Перечитывает файлы настроек, шрифты и языки. */
     private void reload() {
         fingerprint = Storage.fingerprint(dir);
@@ -200,7 +214,7 @@ final class Keyboard implements KeyboardView.Host {
 
     /** Новое поле ввода (и когда окно клавиатуры не показывается — панели поверх экрана). */
     void startInput(EditorInfo info, boolean restarting) {
-        if (!Storage.fingerprint(dir).equals(fingerprint)) reload();
+        if (stale()) reload();
         if (!restarting) {
             Native.reset();
             history.clear();
@@ -223,7 +237,7 @@ final class Keyboard implements KeyboardView.Host {
     /** Окно клавиатуры показано: поле ввода ждёт текста. */
     void startInputView(Window w) {
         // То же поле может снова попросить клавиатуру без нового начала ввода: настройки — свежие.
-        if (!Storage.fingerprint(dir).equals(fingerprint)) reload();
+        if (stale()) reload();
         if (w != null && Build.VERSION.SDK_INT < 35) w.setNavigationBarColor(conf.background);
         typing = true;
         caretKnown = false;
@@ -476,7 +490,7 @@ final class Keyboard implements KeyboardView.Host {
     @Override
     public void touched() {
         // Панели поверх экрана живут и без поля ввода: свои файлы могли поменять в редакторе.
-        if (!Storage.fingerprint(dir).equals(fingerprint)) {
+        if (stale()) {
             reload();
             sync();
         }
@@ -550,7 +564,7 @@ final class Keyboard implements KeyboardView.Host {
         foreground = pkg;
         // Списки `apps` могли поменять в редакторе.
         boolean changed = false;
-        if (!Storage.fingerprint(dir).equals(fingerprint)) {
+        if (stale()) {
             reload();
             changed = true;
         }

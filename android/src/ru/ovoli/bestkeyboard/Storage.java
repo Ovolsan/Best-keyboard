@@ -1,6 +1,10 @@
 package ru.ovoli.bestkeyboard;
 
+import android.Manifest;
 import android.content.ContentResolver;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.os.Environment;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
@@ -38,12 +42,57 @@ final class Storage {
     }
 
     /**
-     * Папка настроек: Android/data/…/files/config — её видно с компьютера по USB,
-     * туда можно класть файлы панелей с Windows как есть.
+     * Папка настроек. С доступом к файлам — «Apps data/Best keyboard»: её видно и в файловом менеджере,
+     * и с компьютера по USB, туда можно класть файлы панелей с Windows как есть. Без доступа — папка
+     * приложения Android/data/…/files/config: на новых Android её не открыть без root.
+     * Получили доступ — настройки из папки приложения один раз копируются в «Apps data».
      */
     static File configDir(Context c) {
+        File app = appDir(c);
+        if (!sharedAccess(c)) return app;
+        File shared = sharedDir();
+        if (!new File(shared, "settings.toml").exists() && new File(app, "settings.toml").exists()) {
+            try {
+                copyDir(app, shared);
+            } catch (IOException e) {
+                return app;
+            }
+        }
+        return shared;
+    }
+
+    /** Папка приложения — там настройки, пока нет доступа к «Apps data». */
+    static File appDir(Context c) {
         File ext = c.getExternalFilesDir(null);
         return new File(ext != null ? ext : c.getFilesDir(), "config");
+    }
+
+    /** «Apps data/Best keyboard» во внутренней памяти. */
+    @SuppressWarnings("deprecation")
+    static File sharedDir() {
+        return new File(new File(Environment.getExternalStorageDirectory(), "Apps data"), "Best keyboard");
+    }
+
+    /** Есть ли доступ к общим папкам: Android 11+ — «Доступ ко всем файлам», раньше — разрешение на запись. */
+    static boolean sharedAccess(Context c) {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return c.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private static void copyDir(File from, File to) throws IOException {
+        File[] files = from.listFiles();
+        if (files == null) return;
+        if (!to.isDirectory() && !to.mkdirs()) throw new IOException("не создать папку " + to);
+        for (File f : files) {
+            if (f.getName().endsWith(".part")) continue;
+            if (f.isDirectory()) {
+                copyDir(f, new File(to, f.getName()));
+            } else {
+                try (InputStream in = new FileInputStream(f)) {
+                    copy(in, new File(to, f.getName()));
+                }
+            }
+        }
     }
 
     // Прежний экран настроек держал их здесь, а не в файле.

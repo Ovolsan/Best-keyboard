@@ -26,6 +26,8 @@ static INSETS: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 static START_SETTINGS: AtomicBool = AtomicBool::new(false);
 /// Файлы настроек заменили целиком (взяли из папки, вернули стандартные) — перечитать редактор.
 static RELOAD: AtomicBool = AtomicBool::new(false);
+/// Папка настроек от Java: «Apps data/Best keyboard», если дали доступ к файлам, иначе папка приложения.
+static CONFIG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn repaint() {
     if let Some(ctx) = CTX.get() {
@@ -45,6 +47,11 @@ pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeReload(_env
     repaint();
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeConfigDir(env: *mut JNIEnv, _cls: jclass, s: jstring) {
+    *CONFIG_DIR.lock().unwrap() = unsafe { java_string(env, s) }.map(PathBuf::from);
+}
+
 /// Приложения с ярлыком: строка на приложение — название, табуляция, пакет.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeApps(env: *mut JNIEnv, _cls: jclass, s: jstring) {
@@ -58,7 +65,8 @@ pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeApps(env: *
     *editor::android_apps().lock().unwrap() = apps;
 }
 
-/// 0 — клавиатура не включена в Android, 1 — включена, 2 — включена и выбрана.
+/// 0 — клавиатура не включена в Android, 1 — включена, 2 — включена и выбрана; бит 4 — стрелка
+/// тачпада, бит 8 — настройки в «Apps data».
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeImeStatus(_env: *mut JNIEnv, _cls: jclass, status: jni_sys::jint) {
     editor::android_ime_status().store(status as u8, Ordering::Relaxed);
@@ -170,6 +178,10 @@ impl eframe::App for Shell {
         }
         // Настройки взяли из папки или вернули стандартные — всё перечитать, на вкладке «Настройки».
         if RELOAD.swap(false, Ordering::Relaxed) {
+            // Папка могла переехать в «Apps data».
+            if let Some(dir) = CONFIG_DIR.lock().unwrap().clone() {
+                self.dir = dir;
+            }
             let opts = editor::Options { dir: self.dir.clone(), panel: None, key: None, settings: true };
             self.inner = editor::create(&ctx, opts);
         }
@@ -206,7 +218,9 @@ fn icon_font(app: &AndroidApp) -> Option<Vec<u8>> {
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
-    let dir = app.external_data_path().or_else(|| app.internal_data_path()).unwrap_or_default().join("config");
+    let dir = CONFIG_DIR.lock().unwrap().clone().unwrap_or_else(|| {
+        app.external_data_path().or_else(|| app.internal_data_path()).unwrap_or_default().join("config")
+    });
     *editor::android_icon_font().lock().unwrap() = icon_font(&app);
     let panel = START_PANEL.lock().unwrap().take();
     let settings = START_SETTINGS.swap(false, Ordering::Relaxed);

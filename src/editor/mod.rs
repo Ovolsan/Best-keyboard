@@ -238,6 +238,10 @@ pub struct Editor {
     apps: Vec<(String, String)>,
     new_app: String,
     confirm_delete: bool,
+    /// «+ Новая панель»: окно с её названием (Some — открыто): что набрано и название по умолчанию.
+    new_panel: Option<(String, String)>,
+    /// Имя файла открытой панели в поле «Файл» (переименование — кнопкой).
+    file_name: String,
     settings: SettingsDoc,
     #[cfg_attr(not(windows), allow(dead_code))]
     autostart: Option<bool>,
@@ -279,6 +283,8 @@ impl Editor {
             apps: Vec::new(),
             new_app: String::new(),
             confirm_delete: false,
+            new_panel: None,
+            file_name: String::new(),
             autostart: None,
         };
         LAYOUTS.with_borrow_mut(|l| *l = ed.layouts.clone());
@@ -314,6 +320,7 @@ impl Editor {
 
     fn open(&mut self, id: &str) {
         self.flush();
+        self.file_name = id.to_string();
         let path = self.panels_dir().join(format!("{id}.toml"));
         match PanelDoc::load(id, path) {
             Ok(mut d) => {
@@ -338,13 +345,23 @@ impl Editor {
         self.dirty_at = None;
     }
 
-    /// Новая панель с одной кнопкой; сразу видна на экране.
-    fn create_panel(&mut self) {
-        let n = (1..).find(|n| !self.panels_dir().join(format!("panel-{n}.toml")).exists()).unwrap_or(1);
-        let id = format!("panel-{n}");
+    /// Новая панель с одной кнопкой и названием `name`; сразу видна на экране. Имя файла (id для
+    /// `panel:`) — из названия, если такого файла ещё нет, иначе panel-N.
+    fn create_panel(&mut self, name: &str) {
+        let dir = self.panels_dir();
+        let free = |id: &str| {
+            !id.is_empty() && !dir.join(format!("{id}.toml")).exists() && !dir.join(format!("{id}.toml.deleted")).exists()
+        };
+        let from_name = config::panel_id_from(name);
+        let id = if free(&from_name) {
+            from_name
+        } else {
+            (1..).map(|n| format!("panel-{n}")).find(|id| free(id)).unwrap_or_default()
+        };
+        let name = if name.is_empty() { id.clone() } else { name.to_string() };
         let text = format!(
             "name = {}\nunit = 44\nvisible = true\nplace = \"center\"\n\n[[key]]\nat = [0, 0]\ntap = \"enter\"\n",
-            import::quote(&format!("Новая панель {n}"))
+            import::quote(&name)
         );
         match std::fs::write(self.panels_dir().join(format!("{id}.toml")), text) {
             Ok(()) => {
@@ -353,6 +370,34 @@ impl Editor {
                 self.status = "Панель создана и показана на экране".into();
             }
             Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Переименовывает файл открытой панели в то, что набрано в поле «Файл»; ссылки на неё
+    /// в других панелях и настройках чинятся.
+    fn rename_panel(&mut self) {
+        let Some(old) = self.doc.as_ref().map(|d| d.id.clone()) else { return };
+        let new = config::panel_id_from(&self.file_name);
+        if new == old {
+            self.file_name = old;
+            return;
+        }
+        self.flush();
+        self.settings.flush();
+        match config::rename_panel(&self.dir, &old, &new) {
+            Ok(()) => {
+                self.refresh_list();
+                self.open(&new);
+                self.status = format!("Файл переименован: panels/{new}.toml");
+            }
+            Err(e) => {
+                // Сам файл мог уже переименоваться — открыть тот, что есть.
+                self.refresh_list();
+                if self.panels_dir().join(format!("{new}.toml")).exists() {
+                    self.open(&new);
+                }
+                self.error = Some(e);
+            }
         }
     }
 
@@ -535,6 +580,8 @@ impl Editor {
             egui::Popup::close_all(ctx);
         } else if self.confirm_delete {
             self.confirm_delete = false;
+        } else if self.new_panel.is_some() {
+            self.new_panel = None;
         } else if self.settings.confirm_reset {
             self.settings.confirm_reset = false;
         } else if self.icon_picker {
@@ -771,7 +818,8 @@ impl Editor {
                     self.add_key_free(EdKey { size: [4.0, 3.0], touchpad: Some(1.0), ..EdKey::default() });
                 }
                 if ui.button("+ Новая панель").clicked() {
-                    self.create_panel();
+                    let n = (1..).find(|n| !self.panel_list.iter().any(|(_, name)| *name == format!("Новая панель {n}"))).unwrap_or(1);
+                    self.new_panel = Some((String::new(), format!("Новая панель {n}")));
                 }
                 if ui.button("Импорт…").on_hover_text("Раскладка TabletFriend (.yaml) или клавиатура Comfort Keys (.txt)").clicked() {
                     self.import();
@@ -808,6 +856,37 @@ impl Editor {
                 });
             }
         });
+
+        if let Some((name, default)) = self.new_panel.as_mut() {
+            let mut create = false;
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique("new_panel")).show(ui.ctx(), |ui| {
+                ui.heading("Новая панель");
+                ui.label("Название — его видно в меню и в списке панелей. Поменять можно и потом, в свойствах панели.");
+                let edit = ui.add(egui::TextEdit::singleline(name).hint_text(default.as_str()).desired_width(320.0));
+                if ui.memory(|m| m.focused().is_none()) && !edit.lost_focus() {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        create = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if create {
+                let (name, default) = self.new_panel.take().unwrap_or_default();
+                let name = name.trim();
+                self.create_panel(if name.is_empty() { &default } else { name });
+            } else if close || modal.should_close() {
+                self.new_panel = None;
+            }
+        }
 
         if self.confirm_delete {
             let name = self.doc.as_ref().map(|d| d.panel.name.clone()).unwrap_or_default();
@@ -1081,15 +1160,29 @@ impl Editor {
         let list = self.panel_list.clone();
         let mut create_for: Option<String> = None;
         let mut open_id: Option<String> = None;
+        let mut rename = false;
         let Some(d) = self.doc.as_mut() else { return };
         let this_id = d.id.clone();
         let p = &mut d.panel;
         ui.heading("Панель");
-        ui.weak(format!("Файл: panels\\{}.toml. Выберите кнопку на холсте, чтобы настроить её.", d.id));
+        ui.weak("Выберите кнопку на холсте, чтобы настроить её.");
         ui.add_space(6.0);
         egui::Grid::new("panel_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
             ui.label("Название");
             ui.text_edit_singleline(&mut p.name);
+            ui.end_row();
+            ui.label("Файл").on_hover_text(
+                "Имя файла в папке panels — его пишут в действиях panel:, show:, switch:. При переименовании ссылки на панель в других панелях и настройках исправляются.",
+            );
+            ui.horizontal(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.file_name).desired_width(140.0));
+                ui.label(".toml");
+                let changed = config::panel_id_from(&self.file_name) != this_id;
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if changed && (ui.button("Переименовать").clicked() || enter) {
+                    rename = true;
+                }
+            });
             ui.end_row();
             ui.label("Размер клетки");
             ui.add(egui::DragValue::new(&mut p.unit).range(12.0..=200.0).speed(0.5).suffix(" т."));
@@ -1168,6 +1261,10 @@ impl Editor {
                     }
                 }
             });
+        }
+        if rename {
+            self.rename_panel();
+            return;
         }
         if let Some(l) = create_for {
             self.create_lang_panel(&l);
@@ -2910,6 +3007,15 @@ impl SettingsDoc {
         ui.add_space(8.0);
         ui.label("Папка настроек:");
         ui.weak(dir.display().to_string());
+        if status & 8 == 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Это папка приложения: на новых Android её не открыть ни в файловом менеджере, ни с компьютера. Дайте доступ к файлам — настройки переедут в «Apps data/Best keyboard».",
+            );
+            if ui.button("Хранить настройки в «Apps data»…").clicked() {
+                platform::android_call(c"sharedStorage");
+            }
+        }
         ui.weak("Сюда можно положить settings.toml и папку panels с компьютера (по USB) — те же файлы, что у Windows-версии; значки — в icons, шрифты — в fonts.");
         ui.horizontal_wrapped(|ui| {
             if ui.button("Взять настройки из папки…").clicked() {

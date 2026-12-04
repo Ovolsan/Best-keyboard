@@ -3,6 +3,10 @@
     package="ru.ovoli.bestkeyboard">
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Настройки в «Apps data/Best keyboard», где их видно в файловом менеджере: до Android 10 — запись
+         в память, с Android 11 — «Доступ ко всем файлам». Даёт пользователь в настройках редактора. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <!-- run:имя.пакета — запуск программ: им нужно видеть программы с ярлыком. -->
     <queries>
@@ -14,6 +18,7 @@
 
     <application
         android:allowBackup="true"
+        android:requestLegacyExternalStorage="true"
         android:extractNativeLibs="true"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
@@ -71,7 +76,12 @@
             android:name=".Settings"
             android:exported="true"
             android:label="@string/app_name"
-            android:targetActivity=".EditorNative" />
+            android:targetActivity=".EditorNative">
+            <!-- NativeActivity ищет библиотеку по метаданным того, что запустили, — и у псевдонима тоже. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="best_keyboard" />
+        </activity-alias>
 
     </application>
 </manifest>

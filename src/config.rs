@@ -925,6 +925,136 @@ pub fn write_set(dir: &Path, name: &str, ids: &[String]) -> Result<(), String> {
     fs::write(&path, doc.to_string()).map_err(|e| format!("settings.toml: {e}"))
 }
 
+/// Имя файла панели из того, что набрал человек: без недопустимых в именах файлов символов,
+/// без точек и пробелов по краям, строчными буквами. Пустая строка — ничего не осталось.
+pub fn panel_id_from(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+        .collect();
+    cleaned.trim().trim_matches('.').trim().to_lowercase()
+}
+
+/// Переименовывает файл панели `old` в `new` (уже очищенное имя) и чинит ссылки на неё: действия
+/// `panel:` `show:` `hide:` `switch:` и `lang_panels` во всех панелях, `[sets]` и `start_panel` в
+/// settings.toml, положение в state.toml. Комментарии в файлах сохраняются.
+pub fn rename_panel(dir: &Path, old: &str, new: &str) -> Result<(), String> {
+    let panels = dir.join("panels");
+    if new.is_empty() {
+        return Err("пустое имя файла".into());
+    }
+    let to = panels.join(format!("{new}.toml"));
+    // На Windows имена без учёта регистра: «Base» → «base» — тот же файл, это не занято.
+    if (to.exists() && !old.eq_ignore_ascii_case(new)) || panels.join(format!("{new}.toml.deleted")).exists() {
+        return Err(format!("panels\\{new}.toml уже есть"));
+    }
+    fs::rename(panels.join(format!("{old}.toml")), &to).map_err(|e| format!("не переименовать: {e}"))?;
+
+    let mut errors = Vec::new();
+    let mut fix = |path: &Path, only: Option<&[&str]>| {
+        let Ok(text) = fs::read_to_string(path) else { return };
+        let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else { return };
+        let mut changed = false;
+        for (key, item) in doc.as_table_mut().iter_mut() {
+            if only.is_none_or(|o| o.contains(&key.get())) {
+                changed |= rename_refs(item, old, new, key.get() == "sets" || key.get() == "lang_panels");
+            }
+        }
+        if changed && let Err(e) = fs::write(path, doc.to_string()) {
+            errors.push(format!("{}: {e}", path.display()));
+        }
+    };
+    if let Ok(rd) = fs::read_dir(&panels) {
+        for p in rd.filter_map(|e| e.ok().map(|e| e.path())) {
+            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml")) {
+                fix(&p, None);
+            }
+        }
+    }
+    fix(&dir.join("settings.toml"), Some(&["sets", "android"]));
+
+    let mut state = load_state(dir);
+    if let Some(s) = state.panels.remove(old) {
+        state.panels.insert(new.to_string(), s);
+    }
+    for g in &mut state.group {
+        if g == old {
+            *g = new.to_string();
+        }
+    }
+    if dir.join("state.toml").exists() {
+        save_state(dir, &state);
+    }
+    if errors.is_empty() { Ok(()) } else { Err(format!("ссылки не исправлены: {}", errors.join("; "))) }
+}
+
+/// Ссылки на панель `old` внутри значения: действия с её именем; `ids` — здесь сами строки — имена
+/// панелей (наборы, `lang_panels`, `start_panel`).
+fn rename_refs(item: &mut toml_edit::Item, old: &str, new: &str, ids: bool) -> bool {
+    match item {
+        toml_edit::Item::Value(v) => rename_in_value(v, old, new, ids),
+        toml_edit::Item::Table(t) => {
+            let mut changed = false;
+            for (k, it) in t.iter_mut() {
+                let ids = ids || k.get() == "lang_panels" || k.get() == "start_panel";
+                changed |= rename_refs(it, old, new, ids);
+            }
+            changed
+        }
+        toml_edit::Item::ArrayOfTables(a) => {
+            let mut changed = false;
+            for t in a.iter_mut() {
+                for (k, it) in t.iter_mut() {
+                    let ids = ids || k.get() == "lang_panels";
+                    changed |= rename_refs(it, old, new, ids);
+                }
+            }
+            changed
+        }
+        toml_edit::Item::None => false,
+    }
+}
+
+fn rename_in_value(v: &mut toml_edit::Value, old: &str, new: &str, ids: bool) -> bool {
+    match v {
+        toml_edit::Value::String(s) => {
+            let cur = s.value().as_str();
+            let replaced = if ids {
+                (cur == old).then(|| new.to_string())
+            } else {
+                cur.split_once(':').and_then(|(head, arg)| {
+                    let h = head.trim().to_lowercase();
+                    (matches!(h.as_str(), "panel" | "show" | "hide" | "switch") && arg.trim() == old).then(|| format!("{head}:{new}"))
+                })
+            };
+            match replaced {
+                Some(r) => {
+                    let decor = s.decor().clone();
+                    *s = toml_edit::Formatted::new(r);
+                    *s.decor_mut() = decor;
+                    true
+                }
+                None => false,
+            }
+        }
+        toml_edit::Value::Array(a) => {
+            let mut changed = false;
+            for x in a.iter_mut() {
+                changed |= rename_in_value(x, old, new, ids);
+            }
+            changed
+        }
+        toml_edit::Value::InlineTable(t) => {
+            let mut changed = false;
+            for (k, x) in t.iter_mut() {
+                changed |= rename_in_value(x, old, new, ids || k.get() == "lang_panels");
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// Значения раздела `[android]` в settings.toml, не трогая остальное (и комментарии).
 /// `only_new` — записать только те, которых в файле ещё нет (перенос старых настроек).
 pub fn write_android(dir: &Path, values: &[(&str, toml_edit::Value)], only_new: bool) -> Result<(), String> {
@@ -1110,6 +1240,40 @@ mod tests {
         let s: Settings = toml::from_str(&text).unwrap();
         assert!(text.contains("# мой комментарий"));
         assert_eq!(s.sets["Набор 1"], vec!["keyboard", "base"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_panel_fixes_refs() {
+        let dir = std::env::temp_dir().join(format!("bk-rename-{}", std::process::id()));
+        let panels = dir.join("panels");
+        fs::create_dir_all(&panels).unwrap();
+        fs::write(dir.join("settings.toml"), "# коммент\nfont = \"num\"\n[sets]\nA = [\"num\", \"base\"]\n[android]\nstart_panel = \"num\"\n").unwrap();
+        fs::write(panels.join("num.toml"), "name = \"Цифры\"\n[[key]]\nat = [0, 0]\ntap = \"switch:num\"\n").unwrap();
+        fs::write(
+            panels.join("base.toml"),
+            "name = \"База\"\nlang_panels = { ru = \"num\" }\n[[key]]\nat = [0, 0]\nlabel = \"num\"\ntap = \"panel:num\" # мой\nhold = [\"show:num\", \"text:panel:num\"]\n",
+        )
+        .unwrap();
+        fs::write(dir.join("state.toml"), "group = [\"num\"]\n[panels.num]\nx = 1\ny = 2\nvisible = true\n").unwrap();
+
+        rename_panel(&dir, "num", "цифры").unwrap();
+        assert!(!panels.join("num.toml").exists());
+        assert!(fs::read_to_string(panels.join("цифры.toml")).unwrap().contains("\"switch:цифры\""));
+        let base = fs::read_to_string(panels.join("base.toml")).unwrap();
+        assert!(base.contains("ru = \"цифры\""));
+        assert!(base.contains("label = \"num\""));
+        assert!(base.contains("tap = \"panel:цифры\" # мой"));
+        assert!(base.contains("[\"show:цифры\", \"text:panel:num\"]"));
+        let s = fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(s.contains("font = \"num\"") && s.contains("# коммент"));
+        assert!(s.contains("[\"цифры\", \"base\"]") && s.contains("start_panel = \"цифры\""));
+        let st = load_state(&dir);
+        assert_eq!(st.group, vec!["цифры"]);
+        assert_eq!(st.panels["цифры"].x, 1);
+        // Занятое имя — отказ, файл на месте.
+        assert!(rename_panel(&dir, "цифры", "base").is_err());
+        assert!(panels.join("цифры.toml").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

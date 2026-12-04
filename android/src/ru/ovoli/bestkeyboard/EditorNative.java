@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
@@ -35,6 +36,7 @@ public final class EditorNative extends NativeActivity {
     /** Открыть вкладку «Настройки». */
     static final String EXTRA_SETTINGS = "settings";
     private static final int PICK_FOLDER = 1;
+    private static final int STORAGE = 2;
 
     static native void nativeText(String text);
 
@@ -52,18 +54,27 @@ public final class EditorNative extends NativeActivity {
     /** Приложения с ярлыком: строка на приложение — название, табуляция, пакет. */
     static native void nativeApps(String apps);
 
-    /** 0 — клавиатура не включена в Android, 1 — включена, 2 — включена и выбрана. */
+    /** Папка настроек (до запуска Rust и когда она переехала в «Apps data»). */
+    static native void nativeConfigDir(String dir);
+
+    /**
+     * 0 — клавиатура не включена в Android, 1 — включена, 2 — включена и выбрана; бит 4 — стрелка
+     * тачпада, бит 8 — настройки в «Apps data».
+     */
     static native void nativeImeStatus(int status);
 
     private TextBridge bridge;
+    /** Где сейчас настройки. */
+    private File dir;
 
     @Override
     protected void onCreate(Bundle saved) {
         // До super.onCreate: там запускается Rust и сразу открывает нужную панель.
         // Это и окно приложения (значок на рабочем столе): при первом запуске — панели по умолчанию.
-        File dir = Storage.configDir(this);
+        dir = Storage.configDir(this);
         Storage.ensureDefaults(this, dir);
         Storage.migrate(Storage.prefs(this), dir);
+        nativeConfigDir(dir.getPath());
         intent(getIntent());
         super.onCreate(saved);
         // Для «Показывать с программами»: приложения с ярлыком (в фоне — их бывает много).
@@ -80,10 +91,17 @@ public final class EditorNative extends NativeActivity {
         bridge = new TextBridge(this);
         addContentView(bridge, new ViewGroup.LayoutParams(1, 1));
         immersive();
+        // Клавиатура (и свайп от края) возвращает строку состояния и навигацию, а флаги сбрасываются —
+        // спрятать их снова, когда система их показала.
+        getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(vis -> {
+            if ((vis & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0) rehide();
+        });
         // Окно рисуется во весь экран: Rust оставляет место под строку состояния, нижнюю панель
         // и клавиатуру (её высота приходит сюда же, пока она открыта).
         getWindow().getDecorView().setOnApplyWindowInsetsListener((v, in) -> {
             nativeInsets(in.getSystemWindowInsetTop(), in.getSystemWindowInsetBottom());
+            // Клавиатуру открыли или убрали («Назад» — без нашего ведома): панели системы — снова спрятать.
+            rehide();
             return v.onApplyWindowInsets(in);
         });
     }
@@ -92,7 +110,28 @@ public final class EditorNative extends NativeActivity {
     protected void onResume() {
         super.onResume();
         immersive();
+        checkDir();
         imeStatus();
+    }
+
+    /** Дали доступ к файлам — настройки переехали в «Apps data»: редактору открыть их там. */
+    private void checkDir() {
+        File d = Storage.configDir(this);
+        if (d.equals(dir)) return;
+        dir = d;
+        Storage.ensureDefaults(this, dir);
+        nativeConfigDir(dir.getPath());
+        nativeReload();
+        toast("Настройки теперь в папке " + dir.getPath());
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == STORAGE) {
+            checkDir();
+            imeStatus();
+        }
     }
 
     /** Редактор уже открыт (он один), а клавиатура просит другую панель или настройки. */
@@ -123,7 +162,8 @@ public final class EditorNative extends NativeActivity {
         // Стрелка тачпада — служба специальных возможностей: включена ли она.
         String services = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         boolean pointer = services != null && services.contains(getPackageName() + "/");
-        nativeImeStatus((selected ? 2 : enabled ? 1 : 0) | (pointer ? 4 : 0));
+        boolean shared = Storage.sharedAccess(this);
+        nativeImeStatus((selected ? 2 : enabled ? 1 : 0) | (pointer ? 4 : 0) | (shared ? 8 : 0));
     }
 
     // --- Кнопки раздела «Клавиатура Android» (зовёт Rust) -----------------------------------------
@@ -134,6 +174,22 @@ public final class EditorNative extends NativeActivity {
 
     public void openAccessibility(boolean unused) {
         runOnUiThread(() -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+    }
+
+    /** Попросить доступ к файлам, чтобы держать настройки в «Apps data». */
+    public void sharedStorage(boolean unused) {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (RuntimeException e) {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                }
+            } else {
+                requestPermissions(new String[] {android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, STORAGE);
+            }
+        });
     }
 
     public void pickIme(boolean unused) {
@@ -210,6 +266,15 @@ public final class EditorNative extends NativeActivity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
+    /** Спрятать строку состояния и навигацию чуть погодя (сразу система показывает их снова). */
+    private void rehide() {
+        View v = getWindow().getDecorView();
+        v.removeCallbacks(hideBars);
+        v.postDelayed(hideBars, 600);
+    }
+
+    private final Runnable hideBars = this::immersive;
+
     @Override
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
@@ -248,6 +313,7 @@ public final class EditorNative extends NativeActivity {
             } else {
                 imm.hideSoftInputFromWindow(bridge.getWindowToken(), 0);
             }
+            rehide();
         });
     }
 
