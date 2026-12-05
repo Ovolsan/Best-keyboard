@@ -323,16 +323,18 @@ pub struct Labels {
 
 #[cfg(windows)]
 impl Labels {
-    /// Читает раскладку активного окна. Если активно наше окно (меню), раскладка не меняется.
+    /// Читает раскладку окна, в которое идёт ввод (фокус активного окна, а не само окно: у программ
+    /// со встроенным браузером язык меняется только у него). Если активно наше окно (меню),
+    /// раскладка не меняется.
     pub fn read(prev: Option<&Labels>, own_pid: u32, shift_latched: bool) -> Labels {
         let hkl = unsafe {
             let fg = GetForegroundWindow();
             let mut pid = 0u32;
-            let tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+            GetWindowThreadProcessId(fg, Some(&mut pid));
             if fg.is_invalid() || pid == own_pid {
                 prev.map(|p| p.hkl).unwrap_or_else(|| GetKeyboardLayout(0))
             } else {
-                GetKeyboardLayout(tid)
+                GetKeyboardLayout(GetWindowThreadProcessId(crate::winutil::input_window(), None))
             }
         };
         let shift = shift_latched || unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;

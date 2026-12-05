@@ -1089,7 +1089,8 @@ impl App {
 
     /// Просит активное окно сменить язык ввода: следующий, предыдущий или конкретный.
     fn switch_language(&self, lang: &Lang) {
-        let fg = unsafe { GetForegroundWindow() };
+        // Запрос — окну с фокусом ввода, как его шлёт сама Windows по Alt+Shift.
+        let fg = winutil::input_window();
         if fg.is_invalid() {
             return;
         }

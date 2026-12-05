@@ -24,6 +24,20 @@ pub fn exe_of_pid(pid: u32) -> Option<String> {
     }
 }
 
+/// Окно, куда сейчас идёт ввод с клавиатуры: фокус переднего окна. У программ со встроенным
+/// браузером (Tauri, WebView2, Electron) это дочернее окно другого потока и даже процесса: язык
+/// переключается у него, а у главного окна раскладка остаётся прежней. Нет фокуса — переднее окно.
+pub fn input_window() -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo};
+    unsafe {
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(0, &mut gti).is_ok() && !gti.hwndFocus.is_invalid() {
+            return gti.hwndFocus;
+        }
+        GetForegroundWindow()
+    }
+}
+
 pub fn pid_of_window(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
