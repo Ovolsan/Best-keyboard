@@ -96,6 +96,8 @@ pub struct Settings {
     pub caret_icon_size: f32,
     /// `false` — внутри панелей отключаются «зажатие пером = правый клик», флики и круги-отклики Windows.
     pub pen_windows_gestures: bool,
+    /// Раз в сутки при запуске спрашивать GitHub, нет ли новой версии (Windows).
+    pub check_updates: bool,
     pub theme: Theme,
     /// Только для Android: на Windows не используется (там языки — раскладки системы).
     pub android: AndroidSettings,
@@ -177,6 +179,7 @@ impl Default for Settings {
             caret_panel_near: false,
             caret_icon_size: 34.0,
             pen_windows_gestures: false,
+            check_updates: true,
             theme: Theme::default(),
             android: AndroidSettings::default(),
         }

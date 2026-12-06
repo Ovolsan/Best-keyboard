@@ -9,7 +9,7 @@ use crate::config::{self, Color, Icon, Settings};
 use crate::action::{self, Action, Lang};
 use crate::{icons, import, keys};
 #[cfg(windows)]
-use crate::{autostart, sound};
+use crate::{autostart, sound, update};
 use doc::{Act, EdKey, EdPanel, LayerSel, PLACES, PanelDoc, Slot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -2623,6 +2623,39 @@ struct SettingsDoc {
     /// Проигрыватель для кнопки ▶ (держится, пока звучит).
     #[cfg(windows)]
     preview: Option<sound::Player>,
+    /// Раздел «Обновления».
+    #[cfg(windows)]
+    updates: UpdatesUi,
+}
+
+/// Раздел «Обновления»: идущая проверка и её итог.
+#[cfg(windows)]
+#[derive(Default)]
+struct UpdatesUi {
+    /// Вкладку уже открывали (проверка при первом показе — если программа нашла новую версию).
+    started: bool,
+    checking: Option<std::sync::mpsc::Receiver<Result<update::Release, String>>>,
+    result: Option<Result<update::Release, String>>,
+    /// Нажали «Скачать архив» — показать, что делать дальше.
+    downloaded: bool,
+    skipped: bool,
+}
+
+#[cfg(windows)]
+impl UpdatesUi {
+    /// Спросить GitHub в фоне; итог заберёт следующая отрисовка.
+    fn start(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::latest());
+            ctx.request_repaint();
+        });
+        self.checking = Some(rx);
+        self.result = None;
+        self.downloaded = false;
+        self.skipped = false;
+    }
 }
 
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -2657,6 +2690,8 @@ impl SettingsDoc {
             confirm_reset: false,
             #[cfg(windows)]
             preview: None,
+            #[cfg(windows)]
+            updates: UpdatesUi::default(),
         };
         s.last = Some(s.render());
         s
@@ -2683,6 +2718,10 @@ impl SettingsDoc {
         d["circles"] = toml_edit::value(v.circles);
         d["snap"] = toml_edit::value(v.snap);
         d["pen_windows_gestures"] = toml_edit::value(v.pen_windows_gestures);
+        // Проверка обновлений есть только у Windows-версии.
+        if cfg!(windows) || d.contains_key("check_updates") {
+            d["check_updates"] = toml_edit::value(v.check_updates);
+        }
         d["sound"] = toml_edit::value(v.sound);
         d["sound_volume"] = toml_edit::value(v.sound_volume as i64);
         for (k, s) in [("sound_key", &v.sound_key), ("sound_delete", &v.sound_delete), ("sound_system", &v.sound_system)] {
@@ -2790,6 +2829,8 @@ impl SettingsDoc {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 #[cfg(not(windows))]
                 self.android_ui(ui, panels, dir);
+                #[cfg(windows)]
+                self.updates_ui(ui, dir);
                 let v = &mut self.values;
                 ui.heading("Жесты");
                 egui::Grid::new("gestures").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -2940,6 +2981,88 @@ impl SettingsDoc {
 
     /// Android: то, чего нет у Windows-версии, — включить клавиатуру в системе, языки, высота,
     /// плавающие панели, вибрация, папка настроек.
+    /// «Обновления»: версия, проверка по кнопке и при запуске, найденный выпуск — скачать архив
+    /// в браузере, открыть страницу или пропустить версию (как в HTML Note: сама программа ничего не ставит).
+    #[cfg(windows)]
+    fn updates_ui(&mut self, ui: &mut egui::Ui, dir: &Path) {
+        let u = &mut self.updates;
+        if !u.started {
+            u.started = true;
+            // Программа при запуске уже нашла новую версию — сразу подробности.
+            let st = update::UpdateState::load(dir);
+            if update::newer(&st.latest, update::VERSION) && st.skip != st.latest {
+                u.start(ui.ctx());
+            }
+        }
+        if let Some(r) = u.checking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Ok(rel) = &r {
+                update::UpdateState::found(dir, rel);
+            }
+            u.result = Some(r);
+            u.checking = None;
+        }
+        let mine = update::label(update::VERSION);
+        ui.heading("Обновления");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Версия {mine}"));
+            let busy = u.checking.is_some();
+            let text = if busy { "Проверяю…" } else { "Проверить обновления" };
+            if ui.add_enabled(!busy, egui::Button::new(text)).on_hover_text("Спросить GitHub о последнем выпуске").clicked() {
+                u.start(ui.ctx());
+            }
+            ui.checkbox(&mut self.values.check_updates, "проверять при запуске (раз в сутки)")
+                .on_hover_text("Найдётся новая версия — сообщение у значка в трее и пункт в его меню");
+        });
+        match &u.result {
+            None => {}
+            Some(Err(e)) => {
+                ui.colored_label(Color32::from_rgb(255, 120, 100), format!("Не удалось проверить: {e}"));
+            }
+            Some(Ok(r)) if !r.is_newer() => {
+                ui.colored_label(Color32::from_rgb(110, 200, 120), format!("У вас последняя версия: {mine}."));
+            }
+            Some(Ok(r)) => {
+                ui.label(RichText::new(format!("Доступна версия {} — у вас {mine}.", update::label(&r.tag))).strong());
+                if !r.notes.is_empty() {
+                    ui.weak(&r.notes);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(zip) = &r.zip
+                        && ui.button("Скачать архив").on_hover_text("Откроется в браузере").clicked()
+                    {
+                        update::open(zip);
+                        u.downloaded = true;
+                    }
+                    if ui.button("Страница выпуска").on_hover_text("Что нового — на GitHub").clicked() {
+                        update::open(&r.page);
+                    }
+                    if !u.skipped && ui.button("Пропустить эту версию").on_hover_text("Не напоминать о ней при запуске").clicked() {
+                        let mut st = update::UpdateState::load(dir);
+                        st.skip = r.tag.clone();
+                        st.save(dir);
+                        u.skipped = true;
+                    }
+                });
+                if u.skipped {
+                    ui.weak("Об этой версии при запуске больше не напомню. Проверить вручную можно здесь же.");
+                }
+                if u.downloaded {
+                    ui.weak(
+                        "Когда архив скачается: закройте Best keyboard (значок в трее → «Выход»), скопируйте из архива \
+                         только BestKeyboard.exe на место старого и запустите его. Папку config из архива не копируйте: \
+                         в ней примеры, они заменят ваши настройки.",
+                    );
+                    if ui.button("Открыть папку программы").clicked()
+                        && let Some(folder) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
+                    {
+                        let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                    }
+                }
+            }
+        }
+        ui.add_space(12.0);
+    }
+
     #[cfg(not(windows))]
     fn android_ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)], dir: &Path) {
         ui.heading("Клавиатура Android");

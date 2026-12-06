@@ -16,6 +16,7 @@ use crate::panel::{Kind, PadGesture, Panel, Phase, View};
 use crate::render::{Align, Gfx, Rect as Box2, Surface, TextStyle};
 use crate::sound;
 use crate::tray::Tray;
+use crate::update;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -45,6 +46,10 @@ const PANEL_CLASS: PCWSTR = w!("BestKeyboard.Panel");
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_MENU: u32 = WM_APP + 2;
 const WM_APP_SHOW: u32 = WM_APP + 3;
+/// Фоновая проверка обновлений закончилась (результат — в UPDATE_RESULT).
+const WM_APP_UPDATE: u32 = WM_APP + 4;
+/// Щелчок по всплывающему сообщению значка в трее.
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 const TIMER_POLL: usize = 1;
 const TIMER_RELOAD: usize = 2;
@@ -68,6 +73,7 @@ const CMD_EDITOR: usize = 903;
 const CMD_SETTINGS: usize = 904;
 const CMD_AUTOSTART: usize = 905;
 const CMD_SAVE_SET: usize = 906;
+const CMD_UPDATE: usize = 907;
 const CMD_QUIT: usize = 999;
 
 const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
@@ -91,6 +97,9 @@ static PEN_GESTURES_OFF: AtomicBool = AtomicBool::new(true);
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
+
+/// Ответ фоновой проверки обновлений — забирает главный поток по WM_APP_UPDATE.
+static UPDATE_RESULT: std::sync::Mutex<Option<std::result::Result<update::Release, String>>> = std::sync::Mutex::new(None);
 
 /// Выполняет `f` над приложением, если оно сейчас не занято.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -220,6 +229,8 @@ struct App {
     sound: Option<(sound::Player, SoundKey)>,
     /// Где тачпад оставил курсор в последний раз.
     pad_cursor: Option<(i32, i32)>,
+    /// Найдена новая версия (метка выпуска): пункт в меню трея.
+    update_available: Option<String>,
     /// Свой курсор тачпада (создаётся при первом касании тачпада).
     pad_pointer: Option<PadPointer>,
 }
@@ -272,6 +283,7 @@ impl App {
             caret: None,
             sound: None,
             pad_cursor: None,
+            update_available: None,
             pad_pointer: None,
         };
         app.caret = app.create_caret_icon().ok();
@@ -286,6 +298,41 @@ impl App {
             SetTimer(Some(self.main), TIMER_POLL, 250, None);
             // Часто: редактор сохраняет правки, и панель на экране должна обновляться почти сразу.
             SetTimer(Some(self.main), TIMER_RELOAD, 400, None);
+        }
+        self.check_updates();
+    }
+
+    // --- Обновления ------------------------------------------------------------------------------
+
+    /// Раз в сутки (если не выключено в настройках) спрашивает GitHub о новой версии — в фоне:
+    /// ответ приходит сообщением WM_APP_UPDATE. Ошибки (нет сети) молча, проверка будет при следующем запуске.
+    fn check_updates(&self) {
+        if !self.settings.check_updates || !update::UpdateState::load(&self.dir).due() {
+            return;
+        }
+        let main = self.main.0 as isize;
+        std::thread::spawn(move || {
+            // Пусть при входе в Windows сначала поднимется сеть.
+            std::thread::sleep(Duration::from_secs(5));
+            let result = update::latest();
+            *UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn update_checked(&mut self) {
+        let Some(Ok(r)) = UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let st = update::UpdateState::found(&self.dir, &r);
+        if r.is_newer() && st.skip != r.tag {
+            let label = update::label(&r.tag);
+            self.tray.notify(
+                "Доступно обновление Best keyboard",
+                &format!("Версия {label}, у вас {}. Нажмите, чтобы открыть «Настройки» → «Обновления».", update::label(update::VERSION)),
+                false,
+            );
+            self.update_available = Some(label);
         }
     }
 
@@ -1640,6 +1687,9 @@ impl App {
         items.push(MenuItem::Sub("Наборы".into(), sets));
         items.push(cmd(CMD_GROUP, "Показать / спрятать панели"));
         items.push(MenuItem::Separator);
+        if let Some(v) = &self.update_available {
+            items.push(cmd(CMD_UPDATE, &format!("Доступно обновление {v}…")));
+        }
         items.push(cmd(CMD_EDITOR, "Редактор панелей…"));
         items.push(cmd(CMD_SETTINGS, "Настройки…"));
         items.push(MenuItem::Cmd(CMD_AUTOSTART, "Запускать вместе с Windows".into(), autostart::enabled()));
@@ -1665,6 +1715,7 @@ impl App {
             CMD_SETTINGS => self.open_editor(None, None, true),
             CMD_AUTOSTART => self.toggle_autostart(),
             CMD_SAVE_SET => self.save_current_set(),
+            CMD_UPDATE => self.open_editor(None, None, true),
             c if (CMD_SET..CMD_SET + self.settings.sets.len()).contains(&c) => {
                 if let Some(name) = self.settings.sets.keys().nth(c - CMD_SET).cloned() {
                     self.apply_set(&name);
@@ -1958,6 +2009,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     with_app(|app| app.menu_ctx = None);
                     show_menu(hwnd);
                 }
+                // Щелчок по сообщению об обновлении — «Настройки» редактора, там раздел «Обновления».
+                NIN_BALLOONUSERCLICK => {
+                    with_app(|app| {
+                        if app.update_available.is_some() {
+                            app.open_editor(None, None, true);
+                        }
+                    });
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -1968,6 +2027,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_APP_SHOW => {
             with_app(|app| app.show_group());
+            return LRESULT(0);
+        }
+        WM_APP_UPDATE => {
+            with_app(|app| app.update_checked());
             return LRESULT(0);
         }
         WM_TIMER => {
