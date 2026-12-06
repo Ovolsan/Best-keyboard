@@ -102,6 +102,9 @@ mod imp {
     /// Вызов метода `имя(boolean)` у окна редактора на Java (ставит `crate::android`).
     pub static CALL: OnceLock<JavaCall> = OnceLock::new();
     pub type JavaCall = Box<dyn Fn(&CStr) + Send + Sync>;
+    /// Вызов метода `имя(String) → String` у окна редактора на Java: сеть, браузер (ставит `crate::android`).
+    pub static JAVA: OnceLock<JavaStrCall> = OnceLock::new();
+    pub type JavaStrCall = Box<dyn Fn(&CStr, &str) -> Option<String> + Send + Sync>;
 
     pub fn ime_status() -> u8 {
         IME_STATUS.load(Ordering::Relaxed)
@@ -112,6 +115,10 @@ mod imp {
         if let Some(f) = CALL.get() {
             f(name);
         }
+    }
+
+    pub fn android_java(name: &CStr, arg: &str) -> Option<String> {
+        JAVA.get().and_then(|f| f(name, arg))
     }
 
     /// Текст — встроенные шрифты egui (с кириллицей); символы вроде ⌫ ⇧ ↵ — из шрифтов Android.

@@ -18,8 +18,14 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
 
 /**
  * Окно на Rust (egui) — NativeActivity. Своё поле ввода у неё не принимает текст от клавиатуры,
@@ -213,6 +219,53 @@ public final class EditorNative extends NativeActivity {
             }
             nativeReload();
         });
+    }
+
+    // --- Проверка обновлений (зовёт Rust) ------------------------------------------------------------
+
+    /**
+     * GET по HTTPS — из потока Rust, не из главного. Ответ: код ответа, перевод строки, тело;
+     * ошибка сети — «0», перевод строки, что случилось.
+     */
+    public String httpGet(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("Accept", "application/vnd.github+json");
+            c.setRequestProperty("User-Agent", "Best-keyboard");
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (in != null) {
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0 && out.size() < (4 << 20)) out.write(buf, 0, n);
+                in.close();
+            }
+            return code + "\n" + out.toString("UTF-8");
+        } catch (UnknownHostException e) {
+            return "0\nнет интернета";
+        } catch (SocketTimeoutException e) {
+            return "0\nне ответил вовремя";
+        } catch (Exception e) {
+            return "0\n" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Открыть адрес в браузере: страницу выпуска, APK. */
+    public String openUrl(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (RuntimeException e) {
+                toast("Не открылся браузер: " + e.getMessage());
+            }
+        });
+        return null;
     }
 
     @Override

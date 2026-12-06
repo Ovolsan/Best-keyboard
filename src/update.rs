@@ -1,8 +1,9 @@
 //! Проверка обновлений: сравнивает версию программы с последним выпуском на GitHub и предлагает
-//! скачать архив. Сама ничего не скачивает и не устанавливает — открывает файл выпуска в браузере.
+//! скачать архив (Windows) или APK (Android). Сама ничего не скачивает и не устанавливает — открывает
+//! файл выпуска в браузере.
 //!
 //! Версия программы — `version` в Cargo.toml, это дата выпуска: «2026.12.4». Выпуски на GitHub
-//! подписаны той же датой: «20261204».
+//! подписаны той же датой: «20261204». Сеть: на Windows — WinHTTP, на Android — Java (окно редактора).
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -50,8 +51,8 @@ pub struct Release {
     pub page: String,
     /// Начало описания выпуска.
     pub notes: String,
-    /// Архив для Windows.
-    pub zip: Option<String>,
+    /// Файл для этой системы: архив Windows (`_x64.zip`) или APK (`_arm64.apk`).
+    pub download: Option<String>,
 }
 
 impl Release {
@@ -79,15 +80,16 @@ struct ApiAsset {
 
 fn parse_release(json: &[u8]) -> Result<Release, String> {
     let r: ApiRelease = serde_json::from_slice(json).map_err(|e| format!("непонятный ответ GitHub: {e}"))?;
-    let zip = r
+    let (exact, any) = if cfg!(windows) { ("_x64.zip", ".zip") } else { ("_arm64.apk", ".apk") };
+    let download = r
         .assets
         .iter()
-        .find(|a| a.name.to_lowercase().ends_with("_x64.zip"))
-        .or_else(|| r.assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
+        .find(|a| a.name.to_lowercase().ends_with(exact))
+        .or_else(|| r.assets.iter().find(|a| a.name.to_lowercase().ends_with(any)))
         .map(|a| a.browser_download_url.clone());
     let body = r.body.unwrap_or_default().replace("\r\n", "\n");
     let notes = body.trim().lines().map(plain).take(10).collect::<Vec<_>>().join("\n");
-    Ok(Release { tag: r.tag_name, page: r.html_url, notes, zip })
+    Ok(Release { tag: r.tag_name, page: r.html_url, notes, download })
 }
 
 /// Строка описания выпуска без разметки GitHub: заголовки `###`, `**жирный**`, `` `код` ``.
@@ -142,15 +144,47 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Открыть страницу GitHub в браузере. Программа работает от администратора, поэтому через
-/// Проводник: так браузер запускается обычным, а не от администратора. Только адреса GitHub.
+/// Открыть страницу GitHub в браузере. Только адреса GitHub.
 pub fn open(url: &str) {
-    if url.starts_with("https://github.com/") {
-        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    if !url.starts_with("https://github.com/") {
+        return;
+    }
+    // Программа работает от администратора, поэтому через Проводник: так браузер запускается
+    // обычным, а не от администратора.
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    #[cfg(not(windows))]
+    let _ = crate::editor::android_java(c"openUrl", url);
+}
+
+/// HTTPS GET через Java (`EditorNative.httpGet`): Java отвечает «код ответа, перевод строки, тело»,
+/// при ошибке сети — «0, перевод строки, текст ошибки».
+#[cfg(not(windows))]
+fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    java_reply(&crate::editor::android_java(c"httpGet", &format!("https://{host}{path}")).ok_or("нет связи с Android")?)
+}
+
+/// Ответ Java на `httpGet`: код ответа, перевод строки, тело; код 0 — ошибка сети, в теле — что случилось.
+#[cfg_attr(windows, allow(dead_code))]
+fn java_reply(reply: &str) -> Result<Vec<u8>, String> {
+    let (code, body) = reply.split_once('\n').unwrap_or((reply, ""));
+    match code.trim().parse::<u32>().unwrap_or(0) {
+        0 => Err(format!("GitHub недоступен: {body}")),
+        s => status_result(s, body.as_bytes().to_vec()),
+    }
+}
+
+fn status_result(status: u32, body: Vec<u8>) -> Result<Vec<u8>, String> {
+    match status {
+        200 => Ok(body),
+        404 => Err("на GitHub ещё нет выпусков".to_string()),
+        403 | 429 => Err("GitHub временно ограничил проверки — попробуйте позже".to_string()),
+        s => Err(format!("GitHub ответил {s}")),
     }
 }
 
 /// HTTPS GET через WinHTTP Windows (прокси системы, свои сертификаты).
+#[cfg(windows)]
 fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::{HSTRING, PCWSTR, w};
@@ -206,14 +240,7 @@ fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             }
             body.extend_from_slice(&buf[..read as usize]);
         }
-        if status != 200 {
-            return Err(match status {
-                404 => "на GitHub ещё нет выпусков".to_string(),
-                403 | 429 => "GitHub временно ограничил проверки — попробуйте позже".to_string(),
-                s => format!("GitHub ответил {s}"),
-            });
-        }
-        Ok(body)
+        status_result(status, body)
     }
 }
 
@@ -239,8 +266,16 @@ mod tests {
               {"name":"BestKeyboard_20261210_x64.zip","browser_download_url":"https://github.com/b.zip"}]}"####;
         let r = parse_release(json).unwrap();
         assert_eq!(r.tag, "20261210");
-        assert_eq!(r.zip.as_deref(), Some("https://github.com/b.zip"));
+        assert_eq!(r.download.as_deref(), Some(if cfg!(windows) { "https://github.com/b.zip" } else { "https://github.com/a.apk" }));
         assert_eq!(r.notes, "Line 1\n- Line 2");
         assert!(parse_release(b"{}").is_err());
+    }
+
+    #[test]
+    fn reply_from_java() {
+        assert_eq!(java_reply("200\n{\"a\":\"b\nc\"}").unwrap(), b"{\"a\":\"b\nc\"}");
+        assert_eq!(java_reply("0\nнет интернета").unwrap_err(), "GitHub недоступен: нет интернета");
+        assert_eq!(java_reply("404\n{}").unwrap_err(), "на GitHub ещё нет выпусков");
+        assert!(java_reply("").is_err());
     }
 }

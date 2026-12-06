@@ -144,6 +144,73 @@ fn call_activity(app: &AndroidApp, name: &CStr, arg: bool) {
     }
 }
 
+/// Вызвать у нашей активности метод `name(String) → String` из любого потока (проверка обновлений
+/// идёт в своём): поток, которого Java ещё не знает, подключается на время вызова.
+fn call_activity_str(app: &AndroidApp, name: &CStr, arg: &str) -> Option<String> {
+    let arg = std::ffi::CString::new(arg).ok()?;
+    unsafe {
+        let vm = app.vm_as_ptr() as *mut jni_sys::JavaVM;
+        let activity = app.activity_as_ptr() as jobject;
+        let inv = (**vm).v1_2;
+        let mut env: *mut JNIEnv = std::ptr::null_mut();
+        let penv = &mut env as *mut *mut JNIEnv as *mut *mut c_void;
+        let attached = match (inv.GetEnv)(vm, penv, jni_sys::JNI_VERSION_1_6) {
+            jni_sys::JNI_OK => false,
+            jni_sys::JNI_EDETACHED => {
+                if (inv.AttachCurrentThread)(vm, penv, std::ptr::null_mut()) != 0 {
+                    return None;
+                }
+                true
+            }
+            _ => return None,
+        };
+        let f = (**env).v1_2;
+        let cls = (f.GetObjectClass)(env, activity);
+        let id = (f.GetMethodID)(env, cls, name.as_ptr(), c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr());
+        let mut out = None;
+        if id.is_null() {
+            (f.ExceptionClear)(env);
+        } else {
+            let s = (f.NewStringUTF)(env, arg.as_ptr());
+            let a = jvalue { l: s };
+            let r = (f.CallObjectMethodA)(env, activity, id, &a);
+            if (f.ExceptionCheck)(env) {
+                (f.ExceptionClear)(env);
+            } else {
+                out = java_string16(env, r);
+            }
+            if !r.is_null() {
+                (f.DeleteLocalRef)(env, r);
+            }
+            (f.DeleteLocalRef)(env, s);
+        }
+        (f.DeleteLocalRef)(env, cls);
+        // Поток, подключённый к Java, должен отключиться до выхода — иначе Android падает.
+        if attached {
+            (inv.DetachCurrentThread)(vm);
+        }
+        out
+    }
+}
+
+/// Строка Java целиком, с эмодзи (UTF-16; `java_string` — модифицированный UTF-8 — их портит).
+unsafe fn java_string16(env: *mut JNIEnv, s: jstring) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    unsafe {
+        let f = (**env).v1_2;
+        let len = (f.GetStringLength)(env, s).max(0) as usize;
+        let chars = (f.GetStringChars)(env, s, std::ptr::null_mut());
+        if chars.is_null() {
+            return None;
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len));
+        (f.ReleaseStringChars)(env, s, chars);
+        Some(out)
+    }
+}
+
 /// Редактор и связь с Android вокруг него: ввод текста, показ клавиатуры, кнопка «Назад».
 struct Shell {
     inner: editor::Editor,
@@ -227,6 +294,9 @@ fn android_main(app: AndroidApp) {
     // Кнопки раздела «Клавиатура Android» в настройках редактора зовут методы окна на Java.
     let caller = app.clone();
     let _ = editor::android_call().set(Box::new(move |name: &CStr| call_activity(&caller, name, false)));
+    // Проверка обновлений: запрос к GitHub и браузер — тоже у окна на Java.
+    let java = app.clone();
+    let _ = editor::android_java_call().set(Box::new(move |name: &CStr, arg: &str| call_activity_str(&java, name, arg)));
     let options = eframe::NativeOptions { android_app: Some(app.clone()), ..Default::default() };
     let _ = eframe::run_native(
         "Best keyboard",

@@ -3,6 +3,8 @@
     package="ru.ovoli.bestkeyboard">
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Проверка обновлений на GitHub — только из окна приложения (редактора); клавиатура в сеть не ходит. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Настройки в «Apps data/Best keyboard», где их видно в файловом менеджере: до Android 10 — запись
          в память, с Android 11 — «Доступ ко всем файлам». Даёт пользователь в настройках редактора. -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
