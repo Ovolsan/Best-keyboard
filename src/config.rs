@@ -875,8 +875,6 @@ const DEFAULT_PANELS: &[(&str, &str)] = &[
     ("keyboard mini.toml", include_str!("../defaults/panels/keyboard mini.toml")),
     ("numpad.toml", include_str!("../defaults/panels/numpad.toml")),
     ("base.toml", include_str!("../defaults/panels/base.toml")),
-    ("bitech-vs.toml", include_str!("../defaults/panels/bitech-vs.toml")),
-    ("bitech-vp.toml", include_str!("../defaults/panels/bitech-vp.toml")),
     ("float.toml", include_str!("../defaults/panels/float.toml")),
     ("touchpad.toml", include_str!("../defaults/panels/touchpad.toml")),
 ];
