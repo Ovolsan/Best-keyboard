@@ -128,7 +128,7 @@ public final class KeyboardView extends View {
         computeLayout(w);
         // Отступы окна — самые свежие: при первом показе окна клавиатуры они приходят позже мерки.
         WindowInsets in = getRootWindowInsets();
-        if (in != null) bottomInset = navInset(in);
+        if (in != null) bottomInset = ownNavInset(in);
         int h = (int) Math.ceil(Math.max(def.rows, 1) * unitY + 2 * pad) + bottomInset;
         setMeasuredDimension(w, h);
     }
@@ -176,12 +176,29 @@ public final class KeyboardView extends View {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets in) {
-        int b = navInset(in);
+        WindowInsets root = getRootWindowInsets();
+        int b = ownNavInset(root != null ? root : in);
         if (b != bottomInset) {
             bottomInset = b;
             requestLayout();
         }
         return in;
+    }
+
+    /**
+     * Сколько снизу закрывает панель навигации — за вычетом того, что уже отступили родители: на
+     * Android 9 окно клавиатуры само отодвигает содержимое от неё (поле у корня окна), и полный
+     * отступ окна дал бы пустую полосу её высоты под клавиатурой.
+     */
+    private int ownNavInset(WindowInsets in) {
+        int taken = 0;
+        for (View v = this; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (v != this) taken += v.getPaddingBottom();
+            if (v.getLayoutParams() instanceof android.view.ViewGroup.MarginLayoutParams) {
+                taken += ((android.view.ViewGroup.MarginLayoutParams) v.getLayoutParams()).bottomMargin;
+            }
+        }
+        return Math.max(0, navInset(in) - taken);
     }
 
     /**
