@@ -4,11 +4,12 @@
 #   .\android\build.ps1             # → dist\BestKeyboard.apk
 #   .\android\build.ps1 -Test       # проверки без Android (нужна только Java)
 #   .\android\build.ps1 -Install    # собрать и поставить на устройство по USB (adb)
+#   .\android\build.ps1 -Config папка  # панели и настройки не из dist\config (для выпуска)
 #
 # Нужны JAVA_HOME и ANDROID_HOME (их задаёт env.ps1). Панели по умолчанию берутся из defaults —
 # те же файлы, что вшиты в Windows-версию. Работа идёт в C:\Dev\target\android: инструменты Android
 # не всегда понимают кириллицу в путях.
-param([switch]$Test, [switch]$Install)
+param([switch]$Test, [switch]$Install, [string]$Config)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -68,7 +69,7 @@ Copy-Item (Join-Path $src 'AndroidManifest.xml') $work
 
 # Панели и настройки: рабочие из dist\config (те, что сейчас у Windows-версии), иначе — из defaults.
 # state.toml и удалённые панели не нужны. Плавающая кнопка (float) нужна в плавающем режиме.
-$config = Join-Path $root 'dist\config'
+$config = if ($Config) { $Config } else { Join-Path $root 'dist\config' }
 if (-not (Test-Path (Join-Path $config 'panels'))) { $config = Join-Path $root 'defaults' }
 Write-Host "Панели — из $config"
 Copy-Item (Join-Path $config 'settings.toml') "$pkg\assets\config\"
