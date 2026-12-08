@@ -1,12 +1,15 @@
 # Цифровой блок. Кнопка «⌨» возвращает клавиатуру на это же место.
 # Цифры — обычные цифровые клавиши, поэтому работают при выключенном NumLock.
 name = "Цифры"
-unit = 40
+unit = 22
 place = "bottom-right"
+padding = 0
+gap = 1
+opacity = 0.91
 
 [[key]]
 at = [0, 0]
-tap = "switch:keyboard"
+tap = "switch:keyboard mini"
 label = "⌨"
 style = "accent"
 

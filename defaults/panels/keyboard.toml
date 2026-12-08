@@ -1,327 +1,335 @@
 # Клавиатура — перенесена из Comfort Keys («.Narrow О»).
 # Буквы нажимаются как физические клавиши, поэтому подписи сами меняются вместе с раскладкой RU/EN.
-# Свайпы: C V X Z A S F Y вверх — Ctrl+буква; пробел вверх — предыдущий язык, вниз — следующий;
+# Свайпы: C V X Z A S F Y вверх — Ctrl+буква; пробел вверх — смена языка;
 # ⌫ влево — удалить слово; стрелки наружу — Home/End/PgUp/PgDn. Кнопка «123» — цифровой блок.
 # Пробел — слайдер: ведите влево-вправо, курсор идёт следом. С включённым Shift — выделение,
 # с Ctrl — по словам.
 # Круг по часовой на букве — заглавная буква.
 # Shift/Ctrl/Alt/Win: касание — на одно нажатие, двойное касание — фиксация.
 name = "Клавиатура"
-unit = 34
+unit = 38
 visible = true
 place = "bottom"
+gap = 1
+padding = 0
+background = true
 
 [[key]]
-at = [12.85, 0]
-size = [1, 0.6]
-tap = "switch:numpad"
-label = "123"
-
-[[key]]
-at = [0, 0.6]
+at = [0, 0]
 size = [1.05, 1]
 tap = "esc"
 
 [[key]]
-at = [1.05, 0.6]
+at = [1.05, 0]
 size = [0.75, 1]
 tap = "`"
 
 [[key]]
-at = [1.8, 0.6]
+at = [1.8, 0]
 size = [1.05, 1]
 tap = "q"
+ne = "1"
 
 [[key]]
-at = [2.85, 0.6]
+at = [2.85, 0]
 size = [0.95, 1]
 tap = "w"
+ne = "2"
 
 [[key]]
-at = [3.8, 0.6]
+at = [3.8, 0]
 tap = "e"
+ne = "3"
 
 [[key]]
-at = [4.8, 0.6]
+at = [4.8, 0]
 size = [1.05, 1]
 tap = "r"
+ne = "4"
 
 [[key]]
-at = [5.85, 0.6]
+at = [5.85, 0]
 tap = "t"
+ne = "5"
 
 [[key]]
-at = [6.85, 0.6]
+at = [6.85, 0]
 size = [0.95, 1]
 tap = "y"
-n = "ctrl+y"
+se = "ctrl+y"
+ne = "6"
 
 [[key]]
-at = [7.8, 0.6]
+at = [7.8, 0]
 size = [1.05, 1]
 tap = "u"
+ne = "7"
 
 [[key]]
-at = [8.85, 0.6]
+at = [8.85, 0]
 tap = "i"
+ne = "8"
 
 [[key]]
-at = [9.85, 0.6]
+at = [9.85, 0]
 tap = "o"
+ne = "9"
 
 [[key]]
-at = [10.85, 0.6]
+at = [10.85, 0]
 size = [0.95, 1]
 tap = "p"
+ne = "0"
 
 [[key]]
-at = [11.8, 0.6]
+at = [11.8, 0]
 size = [1.05, 1]
 tap = "["
 
 [[key]]
-at = [12.85, 0.6]
+at = [12.85, 0]
 tap = "]"
+lang.uk = { tap = "]" }
 
 [[key]]
-at = [13.85, 0.6]
-tap = "\\"
+at = [13.85, 0]
+tap = '\'
 
 [[key]]
-at = [14.85, 0.6]
+at = [14.85, 0]
 size = [1.15, 1]
 tap = "backspace"
 repeat = true
 w = { do = "ctrl+backspace", label = "⇤" }
 
 [[key]]
-at = [16.15, 0.6]
+at = [16, 0]
 tap = "7"
 
 [[key]]
-at = [17.15, 0.6]
+at = [17, 0]
 tap = "8"
 
 [[key]]
-at = [18.15, 0.6]
+at = [18, 0]
 size = [1.05, 1]
 tap = "9"
 
 [[key]]
-at = [0, 1.6]
+at = [0, 1]
 size = [2.05, 1]
 tap = "tab"
 
 [[key]]
-at = [2.05, 1.6]
+at = [2.05, 1]
 tap = "a"
-n = "ctrl+a"
+se = "ctrl+a"
 
 [[key]]
-at = [3.05, 1.6]
+at = [3.05, 1]
 tap = "s"
-n = "ctrl+s"
+se = "ctrl+s"
 
 [[key]]
-at = [4.05, 1.6]
+at = [4.05, 1]
 tap = "d"
 
 [[key]]
-at = [5.05, 1.6]
+at = [5.05, 1]
 tap = "f"
-n = "ctrl+f"
+se = "ctrl+f"
 
 [[key]]
-at = [6.05, 1.6]
+at = [6.05, 1]
 size = [1.05, 1]
 tap = "g"
 
 [[key]]
-at = [7.1, 1.6]
+at = [7.1, 1]
 size = [0.95, 1]
 tap = "h"
 
 [[key]]
-at = [8.05, 1.6]
+at = [8.05, 1]
 tap = "j"
 
 [[key]]
-at = [9.05, 1.6]
+at = [9.05, 1]
 size = [1.05, 1]
 tap = "k"
 
 [[key]]
-at = [10.1, 1.6]
+at = [10.1, 1]
 tap = "l"
 
 [[key]]
-at = [11.1, 1.6]
+at = [11.1, 1]
 size = [0.95, 1]
 tap = ";"
 
 [[key]]
-at = [12.05, 1.6]
+at = [12.05, 1]
 size = [1.05, 1]
 tap = "'"
 
 [[key]]
-at = [13.1, 1.6]
+at = [13.1, 1]
 size = [2.9, 1]
 tap = "enter"
 
 [[key]]
-at = [16.15, 1.6]
+at = [16, 1]
 tap = "4"
 
 [[key]]
-at = [17.15, 1.6]
+at = [17, 1]
 tap = "5"
 
 [[key]]
-at = [18.15, 1.6]
+at = [18, 1]
 size = [1.05, 1]
 tap = "6"
 
 [[key]]
-at = [0, 2.6]
+at = [0, 2]
 size = [2.5, 1]
 tap = "mod:shift"
 
 [[key]]
-at = [2.5, 2.6]
+at = [2.5, 2]
 tap = "z"
-n = "ctrl+z"
+se = "ctrl+z"
 
 [[key]]
-at = [3.5, 2.6]
+at = [3.5, 2]
 size = [0.95, 1]
 tap = "x"
-n = "ctrl+x"
+se = "ctrl+x"
 
 [[key]]
-at = [4.5, 2.6]
+at = [4.45, 2]
 size = [1.05, 1]
 tap = "c"
-n = "ctrl+c"
+se = "ctrl+c"
 
 [[key]]
-at = [5.5, 2.6]
+at = [5.5, 2]
 tap = "v"
-n = "ctrl+v"
+se = "ctrl+v"
 
 [[key]]
-at = [6.5, 2.6]
+at = [6.5, 2]
 tap = "b"
 
 [[key]]
-at = [7.5, 2.6]
+at = [7.5, 2]
 tap = "n"
 
 [[key]]
-at = [8.5, 2.6]
+at = [8.5, 2]
 tap = "m"
 
 [[key]]
-at = [9.5, 2.6]
+at = [9.5, 2]
 tap = ","
 
 [[key]]
-at = [10.5, 2.6]
+at = [10.5, 2]
 tap = "."
 
 [[key]]
-at = [11.5, 2.6]
+at = [11.5, 2]
 tap = "/"
 
 [[key]]
-at = [12.5, 2.6]
+at = [12.5, 2]
 tap = "up"
 repeat = true
 n = { do = "pgup", label = "⇞" }
 
 [[key]]
-at = [13.5, 2.6]
+at = [13.5, 2]
 size = [2.5, 1]
 tap = "mod:rshift"
 
 [[key]]
-at = [16.15, 2.6]
+at = [16, 2]
 tap = "1"
 
 [[key]]
-at = [17.15, 2.6]
+at = [17, 2]
 tap = "2"
 
 [[key]]
-at = [18.15, 2.6]
+at = [18, 2]
 size = [1.05, 1]
 tap = "3"
 
 [[key]]
-at = [0, 3.6]
+at = [0, 3]
 size = [1.6, 1]
 tap = "mod:ctrl"
 
 [[key]]
-at = [1.6, 3.6]
+at = [1.6, 3]
 size = [1.3, 1]
 tap = "mod:win"
 
 [[key]]
-at = [2.85, 3.6]
+at = [2.85, 3]
 size = [1.25, 1]
 tap = "mod:alt"
 
 [[key]]
-at = [4.1, 3.6]
+at = [4.1, 3]
 size = [5.25, 1]
 tap = "space"
-n = "lang:prev"
-s = "lang:next"
 slider = { left = "left", right = "right" }
+s = "lang"
 
 [[key]]
-at = [9.35, 3.6]
+at = [9.35, 3]
 size = [1.15, 1]
 tap = "mod:ralt"
 
 [[key]]
-at = [10.5, 3.6]
+at = [10.5, 3]
 tap = "apps"
 
 [[key]]
-at = [11.5, 3.6]
+at = [11.5, 3]
 tap = "left"
 repeat = true
 w = { do = "home", label = "⇱" }
 
 [[key]]
-at = [12.5, 3.6]
+at = [12.5, 3]
 tap = "down"
 repeat = true
 s = { do = "pgdn", label = "⇟" }
 
 [[key]]
-at = [13.5, 3.6]
+at = [13.5, 3]
 size = [1.05, 1]
 tap = "right"
 repeat = true
 e = { do = "end", label = "⇲" }
 
 [[key]]
-at = [14.55, 3.6]
+at = [14.55, 3]
 size = [1.45, 1]
 tap = "mod:rctrl"
 
 [[key]]
-at = [16.15, 3.6]
+at = [16, 3]
 tap = "0"
 
 [[key]]
-at = [17.15, 3.6]
+at = [17, 3]
 tap = "-"
 
 [[key]]
-at = [18.15, 3.6]
+at = [18, 3]
 size = [1.05, 1]
 tap = "="
+shift = { ne = "F12" }

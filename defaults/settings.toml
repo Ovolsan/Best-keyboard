@@ -26,17 +26,13 @@ snap = true
 # false — внутри панелей отключены системные жесты пера Windows
 # («зажатие = правый клик», флики, круги-отклики). В других программах всё работает как обычно.
 pen_windows_gestures = false
-
-# Значок клавиатуры возле текстового курсора: какую панель открывает и через сколько секунд прячется (0 — не прятать).
-caret_icon = true
-caret_icon_panel = "keyboard"
-caret_icon_timeout = 4
-# Ставить открытую по значку панель прямо под курсором.
-caret_panel_near = false
-
-# Звук нажатий: громкость 0–100; свои WAV — sound_key / sound_delete / sound_system (none — без звука).
-sound = false
+sound = true
 sound_volume = 40
+caret_icon = true
+caret_icon_timeout = 4.0
+caret_icon_panel = "keyboard mini"
+caret_panel_near = false
+caret_icon_size = 25
 
 # Цвета: #RRGGBB или #RRGGBBAA (последние две цифры — непрозрачность).
 [theme]
@@ -47,9 +43,18 @@ key_hover = "#3F3F3F"
 key_pressed = "#CBE6FA"
 key_latched = "#5A848F"
 key_locked = "#CBE6FA"
-text = "#D5D5D5"
+text = "#D2D0A7"
 text_pressed = "#000000"
 hint = "#8FB3BF"
 hint_active = "#FFFFFF"
 border = "#5A848F"
-radius = 0.12
+radius = 0.0
+
+[android]
+langs = ["EN", "RU"]
+height = 108
+floating = false
+vibrate = false
+numpad_auto = true
+start_panel = ""
+keyboard_on_focus = false

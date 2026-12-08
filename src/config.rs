@@ -878,6 +878,7 @@ const DEFAULT_PANELS: &[(&str, &str)] = &[
     ("bitech-vs.toml", include_str!("../defaults/panels/bitech-vs.toml")),
     ("bitech-vp.toml", include_str!("../defaults/panels/bitech-vp.toml")),
     ("float.toml", include_str!("../defaults/panels/float.toml")),
+    ("touchpad.toml", include_str!("../defaults/panels/touchpad.toml")),
 ];
 /// Картинки значков, на которые ссылаются панели по умолчанию.
 const DEFAULT_ICONS: &[(&str, &[u8])] = &[("microsoft-windows.svg", include_bytes!("../defaults/icons/microsoft-windows.svg"))];

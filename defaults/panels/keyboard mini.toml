@@ -6,20 +6,20 @@
 # Круг по часовой на букве — заглавная буква.
 # Shift/Ctrl/Alt/Win: касание — на одно нажатие, двойное касание — фиксация.
 name = "Клавиатура мини"
-unit = 38
+unit = 24.5
 visible = true
 place = "bottom"
 gap = 1
 padding = 0
 background = true
-opacity = 0.86
+opacity = 0.85
 
 [[key]]
 at = [0, 0]
 tap = "q"
 ne = "1"
 shift = { sw = { do = "shift+`", label = "~" }, nw = "`" }
-se = "esc"
+nw = "esc"
 
 [[key]]
 at = [1, 0]
@@ -34,6 +34,7 @@ lang.uk = { sw = "@" }
 at = [2, 0]
 tap = "e"
 ne = "3"
+shift = { sw = "#" }
 
 [[key]]
 at = [3, 0]
@@ -58,7 +59,7 @@ tap = "u"
 ne = "7"
 lang.en = { sw = "?" }
 lang.ru = { sw = "shift+7", shift = { ne = "shift+7" } }
-lang.uk = { sw = "shift+7" }
+lang.uk = { sw = "shift+7", nw = "ґ", shift = { nw = "Ґ" } }
 
 [[key]]
 at = [7, 0]
@@ -69,6 +70,8 @@ ne = "8"
 at = [8, 0]
 tap = "o"
 ne = "9"
+sw = "("
+se = ")"
 
 [[key]]
 at = [9, 0]
@@ -77,16 +80,18 @@ ne = "0"
 se = "-"
 
 [[key]]
-at = [11, 0]
+at = [10, 2]
 tap = "backspace"
 repeat = true
 w = { do = "ctrl+backspace", label = "⇤" }
 se = { do = "delete", icon = "E74D" }
+lang.ru = { w = { do = "ctrl+backspace", label = "⇤" } }
 
 [[key]]
 at = [0, 1]
 tap = "a"
 se = { do = "ctrl+a", icon = "E8B3" }
+ne = "tab"
 
 [[key]]
 at = [1, 1]
@@ -112,37 +117,26 @@ at = [5, 1]
 tap = "h"
 
 [[key]]
-at = [6, 1]
-tap = "j"
-sw = "shift+["
-se = "shift+]"
-
-[[key]]
-at = [7, 1]
-tap = "k"
-sw = "["
-se = "]"
-
-[[key]]
-at = [8, 1]
-tap = "l"
-sw = '\'
-ne = 'shift+\'
-
-[[key]]
 at = [9, 1]
 tap = ";"
+ne = "–"
+sw = "‑"
+nw = "—"
+se = "_"
 
 [[key]]
 at = [10, 1]
 tap = "'"
 lang.en = { sw = '"' }
+lang.ru = { ne = "text:;", sw = "text::" }
+lang.uk = { ne = "text:;", sw = "text::" }
 
 [[key]]
 at = [9, 3]
 tap = "enter"
-ne = "scale:0.7,1,1.5,2"
+ne = "scale:0.65,1,1.5,2"
 size = [2, 1]
+nw = "floating"
 
 [[key]]
 at = [0, 2]
@@ -179,6 +173,10 @@ lang.uk = { ne = "shift+/" }
 [[key]]
 at = [6, 2]
 tap = "n"
+lang.ru = { n = "!", ne = "?" }
+lang.uk = { n = "!", ne = "?" }
+ne = "?"
+n = "!"
 
 [[key]]
 at = [7, 2]
@@ -195,15 +193,9 @@ at = [9, 2]
 tap = "."
 
 [[key]]
-at = [10, 2]
-tap = "/"
-lang.en = { tap = ".", sw = "," }
-lang.ru = { sw = "shift+/" }
-lang.uk = { sw = "shift+/" }
-
-[[key]]
 at = [0, 3]
 tap = "mod:ctrl"
+ne = { do = "switch:numpad", label = "123" }
 
 [[key]]
 at = [1, 3]
@@ -223,6 +215,7 @@ slider = { left = "left", right = "right" }
 sw = "lang:ru"
 s = "lang:en"
 se = "lang:uk"
+n = "panel:touchpad"
 
 [[key]]
 at = [8, 3]
@@ -235,11 +228,28 @@ long = "move"
 [[key]]
 at = [10, 0]
 lang.en = { tap = "/" }
-lang.ru = { tap = "х" }
-lang.uk = { tap = "х" }
+lang.ru = { tap = "х", ne = "text:/", e = "|", se = 'text:\' }
+lang.uk = { tap = "х", ne = "text:/", e = "|", se = 'text:\' }
+tap = "/"
+nw = "text:/"
+w = "|"
+sw = 'text:\'
 
 [[key]]
-at = [11, 1]
-size = [1, 2]
-touchpad = true
-label = "Тачпад"
+at = [6, 1]
+tap = "j"
+lang.en = { tap = "j" }
+sw = "{"
+se = "}"
+
+[[key]]
+at = [7, 1]
+tap = "k"
+se = "text:]"
+sw = "text:["
+
+[[key]]
+at = [8, 1]
+lang.ru = { tap = "д" }
+lang.uk = { tap = "д" }
+tap = "l"

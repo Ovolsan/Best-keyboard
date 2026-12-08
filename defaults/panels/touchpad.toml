@@ -1,0 +1,18 @@
+unit = 40
+visible = true
+place = "center"
+name = "Тачпад"
+gap = 0
+padding = 0
+opacity = 0.9
+background = false
+
+[[key]]
+at = [0, 0.5]
+size = [3, 2]
+touchpad = true
+
+[[key]]
+at = [0, 0]
+size = [1, 0.5]
+tap = "panel:keyboard mini"
