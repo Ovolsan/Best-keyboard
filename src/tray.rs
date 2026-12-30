@@ -17,7 +17,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND, callback: u32, gfx: &Gfx) -> Tray {
-        let icon = make_icon(gfx).or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) }).unwrap_or_default();
+        let icon = resource_icon().or_else(|_| make_icon(gfx)).or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) }).unwrap_or_default();
         let mut tray = Tray { hwnd, icon, callback, added: false };
         tray.add();
         tray
@@ -79,7 +79,25 @@ fn copy(dst: &mut [u16], s: &str) {
     dst[units.len()] = 0;
 }
 
-/// Значок: тёмная клавиатура с тремя рядами клавиш.
+/// Значок программы из ресурсов exe (assets/icon.ico) в размере значка трея.
+fn resource_icon() -> windows::core::Result<HICON> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXSMICON, SM_CYSMICON};
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        let h = LoadImageW(
+            Some(module.into()),
+            windows::core::PCWSTR(1 as _),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )?;
+        Ok(HICON(h.0))
+    }
+}
+
+/// Запасной значок (если в exe нет ресурса): тёмная клавиатура с тремя рядами клавиш.
 fn make_icon(gfx: &Gfx) -> windows::core::Result<HICON> {
     let mut s = Surface::new(gfx)?;
     s.paint(gfx, 32, 32, |p| {

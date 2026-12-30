@@ -84,6 +84,8 @@ pub struct Settings {
     pub sound_key: String,
     pub sound_delete: String,
     pub sound_system: String,
+    /// Заглавная сама: Shift на одно нажатие в начале новой строки и после «. », «? », «! ».
+    pub auto_shift: bool,
     /// Значок клавиатуры возле текстового курсора.
     pub caret_icon: bool,
     /// Через сколько секунд значок прячется (0 — не прятать).
@@ -174,6 +176,7 @@ impl Default for Settings {
             sound_key: String::new(),
             sound_delete: String::new(),
             sound_system: String::new(),
+            auto_shift: false,
             caret_icon: true,
             caret_icon_timeout: 4.0,
             caret_icon_panel: "keyboard".into(),
@@ -411,10 +414,14 @@ impl KeyDef {
     }
 
     /// Свайп с учётом Shift и раскладки. Второе значение — взят ли он из слоя Shift.
+    /// С Shift работают только свайпы слоёв Shift (своей раскладки и общего): не вписанный туда свайп
+    /// с Shift ничего не делает, свайпы обычного слоя не подставляются.
     pub fn swipe_for(&self, d: Dir, shift: bool, lang: &str) -> Option<(&Swipe, bool)> {
-        self.layers(shift, lang)
-            .find_map(|(l, sh)| l.swipes[d as usize].as_ref().map(|s| (s, sh)))
-            .or_else(|| self.swipe(d).map(|s| (s, false)))
+        let found = self.layers(shift, lang).filter(|(_, sh)| *sh == shift).find_map(|(l, sh)| l.swipes[d as usize].as_ref().map(|s| (s, sh)));
+        if shift {
+            return found;
+        }
+        found.or_else(|| self.swipe(d).map(|s| (s, false)))
     }
 
     /// Нажатие с учётом Shift и раскладки. Второе значение — взято ли оно из слоя Shift.
@@ -443,7 +450,7 @@ impl KeyDef {
     }
 
     pub fn has_swipes_for(&self, shift: bool, lang: &str) -> bool {
-        self.has_swipes() || self.layers(shift, lang).any(|(l, _)| l.swipes.iter().any(Option::is_some))
+        Dir::ALL.into_iter().any(|d| self.swipe_for(d, shift, lang).is_some())
     }
 
     /// Что сделать на круговой жест; `None` — у клавиши нет кругового жеста.
@@ -1195,7 +1202,8 @@ mod tests {
         // Свайп вниз есть только в слое Shift, вверх — только в обычном.
         assert!(k.swipe_for(Dir::S, false, "EN").is_none());
         assert_eq!(k.swipe_for(Dir::S, true, "EN").map(|(s, l)| (s.icon.clone(), l)), Some((Some(Icon::Glyph('\u{E8C8}')), true)));
-        assert_eq!(k.swipe_for(Dir::N, true, "EN").map(|(_, l)| l), Some(false));
+        // С Shift свайп обычного слоя не срабатывает: в слое Shift вверх ничего не вписано.
+        assert!(k.swipe_for(Dir::N, true, "EN").is_none());
         assert_eq!(k.icon, Some(Icon::Image("icons/кот.png".into())));
         assert_eq!(parse_icon("file:a b.png"), Some(Icon::Image("a b.png".into())));
         assert_eq!(parse_icon("E765"), Some(Icon::Glyph('\u{E765}')));

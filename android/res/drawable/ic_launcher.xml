@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Значок: клавиатура в цветах темы по умолчанию. -->
+<!-- Значок: клавиша со свайпом из центра в угол (как в assets/icon.svg). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -9,9 +9,23 @@
         android:fillColor="#01202B"
         android:pathData="M24,0h60a24,24 0,0 1,24 24v60a24,24 0,0 1,-24 24h-60a24,24 0,0 1,-24 -24v-60a24,24 0,0 1,24 -24z" />
     <path
-        android:fillColor="#0A4F66"
-        android:pathData="M18,34h72a6,6 0,0 1,6 6v28a6,6 0,0 1,-6 6h-72a6,6 0,0 1,-6 -6v-28a6,6 0,0 1,6 -6z" />
+        android:fillColor="#3D7A99"
+        android:pathData="M30,28h40a12,12 0,0 1,12 12v40a12,12 0,0 1,-12 12h-40a12,12 0,0 1,-12 -12v-40a12,12 0,0 1,12 -12z" />
     <path
         android:fillColor="#CBE6FA"
-        android:pathData="M22,40h8v8h-8z M34,40h8v8h-8z M46,40h8v8h-8z M58,40h8v8h-8z M70,40h8v8h-8z M82,40h4v8h-4z M26,52h8v8h-8z M38,52h8v8h-8z M50,52h8v8h-8z M62,52h8v8h-8z M74,52h8v8h-8z M32,64h44v5h-44z" />
+        android:pathData="M30,20h40a12,12 0,0 1,12 12v40a12,12 0,0 1,-12 12h-40a12,12 0,0 1,-12 -12v-40a12,12 0,0 1,12 -12z" />
+    <path
+        android:fillColor="#3D7A99"
+        android:pathData="M27,29h8v4h-4v4h-4z M27,75v-8h4v4h4v4z M73,75h-8v-4h4v-4h4z" />
+    <path
+        android:fillColor="#01202B"
+        android:pathData="M43,52a7,7 0,1 0,14 0a7,7 0,1 0,-14 0z" />
+    <path
+        android:strokeColor="#F2B84B"
+        android:strokeWidth="9"
+        android:strokeLineCap="round"
+        android:pathData="M52,50L80,22" />
+    <path
+        android:fillColor="#F2B84B"
+        android:pathData="M95,7L89.5,28.5L73.5,12.5z" />
 </vector>

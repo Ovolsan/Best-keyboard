@@ -103,6 +103,10 @@ pub fn key_prims(key: &KeyDef, rect: Rect, touch: Option<&Touch>, state: KeyStat
                 return None;
             }
             if let Some((s, shifted)) = key.swipe_for(d, shift, lang) {
+                // Свайп убран в этом слое (`none`) — подсказки нет.
+                if s.actions.iter().all(|a| matches!(a, Action::Nothing)) {
+                    return None;
+                }
                 let text = match (&s.label, &s.icon) {
                     (Some(l), _) => l.clone(),
                     (None, Some(_)) => String::new(),
@@ -278,7 +282,7 @@ pub fn auto_label(actions: &[Action], ctx: &LookCtx, shift: Option<bool>, hint: 
                 parts.join("+")
             }
         }
-        Action::Text(s) => s.trim().to_string(),
+        Action::Text(s) | Action::Paste(s) => s.trim().to_string(),
         Action::Sticky(vk) | Action::Toggle(vk) => l.key(*vk, sh),
         Action::Hold(vks) | Action::Press(vks) | Action::Release(vks) => vks.iter().map(|&k| l.key(k, sh)).collect::<Vec<_>>().join("+"),
         Action::Set(name) => name.clone(),
@@ -300,6 +304,7 @@ pub fn auto_label(actions: &[Action], ctx: &LookCtx, shift: Option<bool>, hint: 
         Action::HideSelf => "✕".into(),
         Action::Quit => "⏻".into(),
         Action::Floating => "⧉".into(),
+        Action::Nothing => String::new(),
         Action::Run(_) => "▶".into(),
         Action::PanelToggle(id) | Action::PanelShow(id) | Action::PanelHide(id) | Action::Switch(id) => {
             ctx.names.get(id).cloned().unwrap_or_else(|| id.clone())
@@ -337,7 +342,9 @@ mod tests {
         };
         let en = draw("EN", false, &[], 0);
         assert_eq!(texts(&en), vec!["^C", "q"]);
-        assert_eq!(texts(&draw("RU", true, &[], 0)), vec!["^C", "ё", "Й"]);
+        assert_eq!(texts(&draw("RU", false, &[], 0)), vec!["^C", "ё", "й"]);
+        // С Shift свайпы обычного слоя и слоя раскладки не действуют — и подсказок к ним нет.
+        assert_eq!(texts(&draw("RU", true, &[], 0)), vec!["Й"]);
         // Модификатор на одно нажатие подсвечен своим цветом.
         let lshift = crate::keys::parse("shift").unwrap();
         let latched = draw("EN", true, &[(lshift, ModState::Latched)], 1);

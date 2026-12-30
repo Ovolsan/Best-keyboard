@@ -1,8 +1,8 @@
 //! Действия кнопок и их разбор из строк настроек.
 //!
 //! Примеры строк: `ctrl+c`, `text:вс `, `mod:shift`, `toggle:ctrl`, `hold:space`,
-//! `press:shift`, `release:shift`, `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`,
-//! `set:Работа`, `panels`, `lang`, `lang:prev`, `lang:ru`, `scale:1.5`, `scale:1,1.5,2`, `menu`, `move`, `edit`.
+//! `paste:длинный текст`, `press:shift`, `release:shift`, `wait:200`, `run:calc.exe`, `panel:numpad`, `switch:numpad`,
+//! `set:Работа`, `panels`, `lang`, `lang:prev`, `lang:ru`, `scale:1.5`, `scale:1,1.5,2`, `menu`, `move`, `edit`, `none`.
 
 use crate::keys;
 
@@ -12,6 +12,9 @@ pub enum Action {
     Keys(Vec<u16>),
     /// Набрать текст как есть, в любой раскладке.
     Text(String),
+    /// Вставить текст через буфер обмена (Ctrl+V) — сразу целиком; прежний текст буфера потом
+    /// возвращается. На Android — то же, что `text:`.
+    Paste(String),
     /// Модификатор на одно нажатие: касание — до следующей клавиши, двойное касание — фиксация.
     Sticky(u16),
     /// Держать клавишу нажатой до повторного касания.
@@ -46,6 +49,8 @@ pub enum Action {
     Quit,
     /// Плавающие панели вкл/выкл (Android: панели поверх экрана или одна внизу во всю ширину).
     Floating,
+    /// Ничего не делать (`none`): в слое Shift или раскладки убирает то, что иначе взялось бы из обычного слоя.
+    Nothing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +83,8 @@ pub fn parse(s: &str) -> Result<Action, String> {
     };
     let action = match (head.as_str(), arg) {
         ("text", Some(a)) => Action::Text(a.to_string()),
+        ("paste", Some(a)) if !a.is_empty() => Action::Paste(a.to_string()),
+        ("paste", _) => return Err(format!("«{s}»: после «paste:» нужен текст")),
         ("mod", a) => Action::Sticky(one_key(&need(a)?)?),
         ("toggle", a) => Action::Toggle(one_key(&need(a)?)?),
         ("hold", a) => Action::Hold(combo(&need(a)?)?),
@@ -105,6 +112,7 @@ pub fn parse(s: &str) -> Result<Action, String> {
         ("move", None) => Action::Move,
         ("quit", None) => Action::Quit,
         ("floating", None) => Action::Floating,
+        ("none", None) => Action::Nothing,
         (_, None) => match combo(t) {
             Ok(vks) => Action::Keys(vks),
             // Один знак, которого нет на клавишах («@», «№», «~»), печатается как текст — в любой раскладке.
@@ -193,6 +201,9 @@ mod tests {
         assert_eq!(parse("hide:base"), Ok(Action::PanelHide("base".into())));
         assert_eq!(parse("panels"), Ok(Action::TogglePanels));
         assert_eq!(parse("floating"), Ok(Action::Floating));
+        assert_eq!(parse("none"), Ok(Action::Nothing));
+        assert_eq!(parse("paste:Добрий день, a:b"), Ok(Action::Paste("Добрий день, a:b".into())));
+        assert!(parse("paste:").is_err());
         assert_eq!(parse("lang"), Ok(Action::Language(Lang::Next)));
         assert_eq!(parse("lang:prev"), Ok(Action::Language(Lang::Prev)));
         assert_eq!(parse("scale:+"), Ok(Action::Scale(ScaleTo::Step(1.15))));

@@ -51,6 +51,9 @@ mod imp {
         crate::winutil::clipboard_text()
     }
 
+    /// Кнопки «Вставить» у полей не нужны: в полях работает Ctrl+V.
+    pub const PASTE_BUTTONS: bool = false;
+
     /// Программы для списка «Показывать с программами»: что показать и что записать.
     pub fn running_apps() -> Vec<(String, String)> {
         crate::winutil::running_apps().into_iter().map(|e| (e.clone(), e)).collect()
@@ -144,9 +147,17 @@ mod imp {
         keys::char_for(vk, lang, shift, false).unwrap_or_else(|| format!("#{vk}"))
     }
 
+    /// Текст буфера обмена Android: свежий — у окна на Java, иначе — тот, что был, когда окно получило фокус.
     pub fn clipboard_text() -> Option<String> {
+        // Java отвечает и на пустой буфер (пустой строкой); нет ответа — старая сборка оболочки.
+        if let Some(t) = android_java(c"clipboardText", "") {
+            return (!t.is_empty()).then_some(t);
+        }
         CLIPBOARD.lock().ok().and_then(|c| c.clone())
     }
+
+    /// У полей egui на телефоне нет меню «Вставить» — рядом с полями действий кнопки «Вставить».
+    pub const PASTE_BUTTONS: bool = true;
 
     /// Приложения Android с ярлыком: «название — пакет» → пакет (их передаёт Java при запуске).
     pub static APPS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());

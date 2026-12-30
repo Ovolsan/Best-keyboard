@@ -8,6 +8,7 @@ use crate::action::{Action, Lang, ScaleTo};
 use crate::autostart;
 use crate::winutil;
 use crate::config::{self, PanelDef, PanelState, Place, Settings, State};
+use crate::engine::autocap::AutoCap;
 use crate::engine::mods::{KeyOp, ModState, Mods};
 use crate::engine::touch::{Effect, Env, Geo, Keypad, Rules, SecondFinger, Touch};
 use crate::input;
@@ -213,6 +214,10 @@ struct App {
     tray: Tray,
     pid: u32,
     mods: Mods,
+    /// Что напечатали панели — для заглавной самой (Shift после «. » и на новой строке).
+    autocap: AutoCap,
+    /// После `paste:`: когда вернуть в буфер обмена прежний текст, что положили мы и что было.
+    clip_restore: Option<(Instant, String, Option<String>)>,
     labels: Labels,
     deferred: Vec<Deferred>,
     fingerprint: Vec<(PathBuf, Option<SystemTime>)>,
@@ -223,6 +228,11 @@ struct App {
     last_fg: HWND,
     /// Для какой панели и кнопки открыто меню.
     menu_ctx: Option<(usize, Option<usize>)>,
+    /// Где показать меню действия `menu` — под кнопкой, с которой его вызвали (экранные координаты).
+    /// `None` — у курсора (трей, правый щелчок).
+    menu_anchor: Option<RECT>,
+    /// Кнопка последнего касания: панель и кнопка (для `menu_anchor`).
+    last_down: Option<(usize, Option<usize>)>,
     /// Значок клавиатуры возле текстового курсора.
     caret: Option<CaretIcon>,
     /// Звук нажатий (если включён) и настройки, из которых он собран.
@@ -274,12 +284,16 @@ impl App {
             tray,
             pid,
             mods: Mods::default(),
+            autocap: AutoCap::default(),
+            clip_restore: None,
             labels: Labels::read(None, pid, false),
             deferred: Vec::new(),
             closed: false,
             auto_shown: HashSet::new(),
             last_fg: HWND::default(),
             menu_ctx: None,
+            menu_anchor: None,
+            last_down: None,
             caret: None,
             sound: None,
             pad_cursor: None,
@@ -635,6 +649,7 @@ impl App {
             // Правая кнопка мыши или кнопка на пере — меню этой панели и кнопки под ней.
             let p = &self.panels[i];
             let key = p.key_at(x - p.pos.0, y - p.pos.1);
+            self.menu_anchor = None;
             self.post_menu(Some(i), key);
             return;
         }
@@ -651,6 +666,7 @@ impl App {
         }
         p.hover = None;
         let key = p.key_at(x - p.pos.0, y - p.pos.1).filter(|&k| p.def.keys[k].touchpad.is_none());
+        self.last_down = Some((i, key));
         self.keypad(i, |kp, env| kp.down(env, id, kind == Kind::Touch, x as f32, y as f32, key));
     }
 
@@ -676,6 +692,9 @@ impl App {
     /// Один шаг слайдера. Модификаторы на одно нажатие не сбрасываются до конца движения:
     /// со включённым Shift слайдер по пробелу выделяет текст.
     fn slide_step(&mut self, i: usize, actions: &[Action]) {
+        // Слайдер водит курсор: что перед ним — уже неизвестно.
+        self.autocap.reset();
+        self.mods.auto_shift(false);
         for a in actions {
             match a {
                 Action::Keys(vks) => input::combo(vks),
@@ -1067,17 +1086,34 @@ impl App {
             }
             self.exec(from, a);
         }
+        self.auto_shift();
         self.refresh();
     }
 
     fn exec(&mut self, from: usize, a: &Action) {
         match a {
             Action::Keys(vks) | Action::Hold(vks) => {
-                input::combo(vks);
+                // Автоматический Shift в системе не нажат (иначе он залипал бы и для мыши, и для своей
+                // клавиатуры): он добавляется к этой клавише.
+                let auto = self.mods.auto_on() && auto_shift_fits(vks);
+                self.track_keys(vks);
+                if auto {
+                    let mut with_shift = vec![crate::keys::vk::VK_LSHIFT.0];
+                    with_shift.extend_from_slice(vks);
+                    input::combo(&with_shift);
+                } else {
+                    input::combo(vks);
+                }
                 self.release_latched();
             }
             Action::Text(s) => {
+                self.autocap.typed(s);
                 input::text(s);
+                self.release_latched();
+            }
+            Action::Paste(s) => {
+                self.autocap.typed(s);
+                self.paste(s);
                 self.release_latched();
             }
             Action::Sticky(vk) => self.sticky(*vk),
@@ -1102,7 +1138,11 @@ impl App {
             Action::HideSelf => self.set_visible(from, false),
             Action::TogglePanels => self.toggle_group(),
             Action::Language(lang) => self.switch_language(lang),
-            Action::Menu => self.post_menu(Some(from), None),
+            Action::Menu => {
+                // Касанием курсор не двигается (или уходит туда, где кончился свайп): меню — под кнопкой.
+                self.menu_anchor = Some(self.anchor_rect(from));
+                self.post_menu(Some(from), None);
+            }
             Action::Press(vks) => vks.iter().for_each(|&vk| input::press(vk)),
             Action::Release(vks) => vks.iter().for_each(|&vk| input::release(vk)),
             Action::Set(name) => self.apply_set(name),
@@ -1112,7 +1152,7 @@ impl App {
                 let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             // Плавающие панели вкл/выкл — только Android: на Windows панели и так окна.
-            Action::Floating => {}
+            Action::Floating | Action::Nothing => {}
         }
     }
 
@@ -1124,9 +1164,12 @@ impl App {
     /// Действие из слоя Shift: оно уже «со Shift» по смыслу, поэтому наш Shift на это время
     /// отпускается. Shift на одно нажатие этим нажатием израсходован, зафиксированный — возвращается.
     fn run_shift_layer(&mut self, from: usize, actions: &[Action]) {
+        let auto = self.mods.auto_on();
         let ours = self.mods.suspend_shift();
         for &(vk, _) in &ours {
-            input::release(vk);
+            if !auto {
+                input::release(vk);
+            }
         }
         self.run_actions(from, actions);
         let ops = self.mods.restore_shift(&ours);
@@ -1159,6 +1202,41 @@ impl App {
         unsafe {
             let _ = PostMessageW(Some(fg), WM_INPUTLANGCHANGEREQUEST, WPARAM(wp), LPARAM(lp));
         }
+    }
+
+    /// Запомнить, что напечатает клавиша (для заглавной самой): знак — по раскладке, ⌫ — стереть знак,
+    /// стрелки, сочетания с Ctrl/Alt и прочее — курсор неизвестно где.
+    fn track_keys(&mut self, vks: &[u16]) {
+        use crate::engine::Layout;
+        use crate::keys::vk::{VK_BACK, VK_RETURN, VK_SPACE};
+        let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
+        let other = mods.iter().any(|&m| !keys::is_shift(m))
+            || self.mods.list.iter().any(|(vk, _)| keys::is_modifier(*vk) && !keys::is_shift(*vk));
+        let [vk] = rest.as_slice() else {
+            self.autocap.reset();
+            return;
+        };
+        if other {
+            self.autocap.reset();
+            return;
+        }
+        let shift = self.shift_on() || !mods.is_empty();
+        match *vk {
+            v if v == VK_BACK.0 => self.autocap.backspace(),
+            v if v == VK_RETURN.0 => self.autocap.typed("\n"),
+            v if v == VK_SPACE.0 => self.autocap.typed(" "),
+            v if keys::is_char_key(v) && keys::name_label(v).is_none() => {
+                let c = Layout::key(&self.labels, v, shift);
+                self.autocap.typed(&c);
+            }
+            _ => self.autocap.reset(),
+        }
+    }
+
+    /// Заглавная сама (настройка `auto_shift`): Shift на одно нажатие после «. », «? », «! » и Enter.
+    fn auto_shift(&mut self) {
+        let want = self.settings.auto_shift && self.autocap.wants();
+        self.mods.auto_shift(want);
     }
 
     /// Касание — до следующей клавиши, быстрое второе касание — фиксация, ещё касание — выключить.
@@ -1231,6 +1309,43 @@ impl App {
         self.sync_lang_panels();
         self.check_foreground();
         self.check_caret();
+        self.restore_clipboard(false);
+    }
+
+    /// `paste:` — текст в буфер обмена и Ctrl+V: приходит целиком и сразу, даже на слабом компьютере.
+    /// Прежний текст буфера возвращается чуть позже (программе нужно время, чтобы вставить).
+    fn paste(&mut self, s: &str) {
+        use crate::keys::vk::VK_LCONTROL;
+        const VK_V: u16 = 0x56;
+        // Вторая вставка подряд: вернуть потом нужно то, что было до первой, а не её текст.
+        let old = match self.clip_restore.take() {
+            Some((_, _, old)) => old,
+            None => winutil::clipboard_text(),
+        };
+        if !winutil::set_clipboard_text(s) {
+            // Буфер не дался — напечатать, как `text:`.
+            self.clip_restore = None;
+            input::text(s);
+            return;
+        }
+        input::combo(&[VK_LCONTROL.0, VK_V]);
+        self.clip_restore = Some((Instant::now() + Duration::from_millis(1500), s.to_string(), old));
+    }
+
+    /// Вернуть прежний текст буфера обмена после `paste:`, если в буфере всё ещё наш текст
+    /// (скопировали что-то своё — не трогать). `now` — сразу (выход из программы).
+    fn restore_clipboard(&mut self, now: bool) {
+        let Some((due, ours, _)) = &self.clip_restore else { return };
+        if !now && Instant::now() < *due {
+            return;
+        }
+        let ours = ours.clone();
+        let Some((_, _, old)) = self.clip_restore.take() else { return };
+        if let Some(old) = old
+            && winutil::clipboard_text().map(|t| t.replace("\r\n", "\n")) == Some(ours.replace("\r\n", "\n"))
+        {
+            winutil::set_clipboard_text(&old);
+        }
     }
 
     fn run_deferred(&mut self) {
@@ -1417,6 +1532,9 @@ impl App {
             return;
         }
         self.last_fg = fg;
+        // Другое окно — что перед курсором, уже неизвестно: заглавная сама выключается.
+        self.autocap.reset();
+        self.auto_shift();
         let pid = winutil::pid_of_window(fg);
         // Свои окна (меню, редактор) и окна оболочки не считаются сменой программы.
         if pid == self.pid || winutil::is_shell_window(fg) || !self.panels.iter().any(|p| !p.def.apps.is_empty()) {
@@ -1614,7 +1732,7 @@ impl App {
         let kind = match tap.first() {
             Some(Action::Keys(v)) if v.len() == 1 && keys::is_delete(v[0]) => sound::Kind::Delete,
             Some(Action::Keys(v)) if v.len() == 1 && keys::is_char_key(v[0]) => sound::Kind::Key,
-            Some(Action::Text(_)) => sound::Kind::Key,
+            Some(Action::Text(_) | Action::Paste(_)) => sound::Kind::Key,
             _ => sound::Kind::System,
         };
         player.play(kind);
@@ -1653,6 +1771,25 @@ impl App {
     // --- Меню и выход ------------------------------------------------------------------------
 
     /// Открыть меню после текущего сообщения (из обработчика касания его открывать нельзя).
+    /// Экранный прямоугольник кнопки, которой коснулись последней на панели `i` (или всей панели).
+    fn anchor_rect(&self, i: usize) -> RECT {
+        let p = &self.panels[i];
+        let (w, h) = p.size();
+        let key = self.last_down.filter(|(pi, _)| *pi == i).and_then(|(_, k)| k).filter(|&k| k < p.def.keys.len());
+        match key {
+            Some(k) => {
+                let r = p.key_rect(k);
+                RECT {
+                    left: p.pos.0 + r.l.floor() as i32,
+                    top: p.pos.1 + r.t.floor() as i32,
+                    right: p.pos.0 + r.r.ceil() as i32,
+                    bottom: p.pos.1 + r.b.ceil() as i32,
+                }
+            }
+            None => RECT { left: p.pos.0, top: p.pos.1, right: p.pos.0 + w, bottom: p.pos.1 + h },
+        }
+    }
+
     fn post_menu(&mut self, panel: Option<usize>, key: Option<usize>) {
         self.menu_ctx = panel.map(|i| (i, key));
         unsafe {
@@ -1740,6 +1877,7 @@ impl App {
 
     /// Сохраняет положение панелей и отпускает все клавиши. Можно звать несколько раз.
     fn shutdown(&mut self) {
+        self.restore_clipboard(true);
         if self.closed {
             return;
         }
@@ -1982,11 +2120,20 @@ fn show_menu(main: HWND) {
     unsafe {
         let Some(menu) = build(&items) else { return };
         let prev = GetForegroundWindow();
+        let anchor = with_app(|app| app.menu_anchor.take()).flatten();
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Без этого меню не закрывается кликом мимо. После меню фокус возвращается окну, где печатали.
         let _ = SetForegroundWindow(main);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, main, None).0;
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let cmd = match anchor {
+            // Под кнопкой, левым краем по ней; не помещается снизу — над ней (кнопку меню не закрывает).
+            Some(r) => {
+                let params = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: r };
+                TrackPopupMenuEx(menu, (flags | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL).0, r.left, r.bottom, main, Some(&params)).0
+            }
+            None => TrackPopupMenu(menu, flags, pt.x, pt.y, None, main, None).0,
+        };
         let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         if !prev.is_invalid() && prev != main {
@@ -2109,4 +2256,11 @@ fn key_ops(ops: &[KeyOp]) {
             KeyOp::Release(vk) => input::release(vk),
         }
     }
+}
+
+/// Автоматический Shift добавляется только к одной клавише-букве без других модификаторов: Enter,
+/// Backspace, стрелки и сочетания идут как есть (Shift+Enter в мессенджерах — не «отправить»).
+fn auto_shift_fits(vks: &[u16]) -> bool {
+    let (mods, rest): (Vec<u16>, Vec<u16>) = vks.iter().partition(|&&k| keys::is_modifier(k));
+    mods.is_empty() && matches!(rest.as_slice(), [v] if keys::is_char_key(*v) && keys::name_label(*v).is_none() && *v != keys::vk::VK_SPACE.0)
 }

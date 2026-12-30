@@ -22,7 +22,11 @@ fn main() {
 
     fs::write(&manifest, MANIFEST.replace("{level}", level)).expect("манифест");
     let path = manifest.display().to_string().replace('\\', "/");
-    fs::write(&rc, format!("1 24 \"{path}\"\n")).expect("app.rc");
+    // Значок программы (файл exe, панель задач, трей): assets/icon.ico, нарисован из assets/icon.svg.
+    let ico = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("assets").join("icon.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    let ico = ico.display().to_string().replace('\\', "/");
+    fs::write(&rc, format!("1 24 \"{path}\"\n1 ICON \"{ico}\"\n")).expect("app.rc");
 
     let windres = env::var("WINDRES").unwrap_or_else(|_| "windres".into());
     let status = Command::new(&windres)

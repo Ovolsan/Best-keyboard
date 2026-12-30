@@ -269,8 +269,9 @@ impl EdKey {
     }
 
     /// Что сработает на месте `s` в слое `sel`, если там пусто, и из какого слоя оно возьмётся.
+    /// Свайп в слое Shift берётся только из слоёв Shift (как в программе: `KeyDef::swipe_for`).
     pub fn inherited(&self, sel: &LayerSel, s: Slot) -> Option<(&Act, LayerSel)> {
-        sel.fallbacks().into_iter().find_map(|f| {
+        sel.fallbacks().into_iter().filter(|f| !(s.is_swipe() && sel.shift && !f.shift)).find_map(|f| {
             let a = self.layer_slot(&f, s);
             (!a.is_empty()).then_some((a, f))
         })
@@ -914,7 +915,8 @@ tap = ["text:вс", "space"]
         let k = &d.panel.keys[2];
         let ru_shift = LayerSel { lang: Some("RU".into()), shift: true };
         assert_eq!(k.inherited(&ru_shift, Slot::Tap).map(|(a, l)| (a.steps.clone(), l.shift)), Some((vec!["ctrl+shift+c".into()], true)));
-        assert_eq!(k.inherited(&ru_shift, Slot::N).map(|(_, l)| l.is_base()), Some(true));
+        // Свайп с Shift из обычного слоя не берётся.
+        assert!(k.inherited(&ru_shift, Slot::N).is_none());
         assert_eq!(k.face(&ru_shift).0.map(String::as_str), Some("ВСЁ"));
         assert!(d.paste_keys("просто текст").is_err());
     }

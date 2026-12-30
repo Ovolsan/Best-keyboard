@@ -16,6 +16,8 @@ use winit::platform::android::activity::AndroidApp;
 
 /// Текст от клавиатуры, ещё не отданный egui.
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Вставка от клавиатуры (Ctrl+V, «Вставить»): текст буфера обмена Android, ещё не отданный egui.
+static PENDING_PASTE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Чтобы попросить перерисовку из потока Java.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 /// Какую панель открыть (из Intent: «Изменить эту панель…»).
@@ -88,6 +90,16 @@ pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativeText(env: *
         if let Some(ctx) = CTX.get() {
             ctx.request_repaint();
         }
+    }
+}
+
+/// Вставка: у egui-winit на Android свой пустой буфер обмена, текст даёт Java (`TextBridge`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_ovoli_bestkeyboard_EditorNative_nativePaste(env: *mut JNIEnv, _cls: jclass, s: jstring) {
+    // UTF-16 целиком: в буфере бывают эмодзи.
+    if let Some(text) = unsafe { java_string16(env, s) } {
+        PENDING_PASTE.lock().unwrap().push(text);
+        repaint();
     }
 }
 
@@ -211,12 +223,26 @@ unsafe fn java_string16(env: *mut JNIEnv, s: jstring) -> Option<String> {
     }
 }
 
-/// Редактор и связь с Android вокруг него: ввод текста, показ клавиатуры, кнопка «Назад».
+/// Редактор и связь с Android вокруг него: ввод текста, показ клавиатуры, кнопка «Назад», буфер обмена.
 struct Shell {
     inner: editor::Editor,
     app: AndroidApp,
     keyboard: bool,
     dir: PathBuf,
+    /// Поле, в котором последним набирали текст (куда вставлять кнопкой «Вставить»).
+    text_focus: Option<egui::Id>,
+    /// Поле было в фокусе в прошлом кадре: кнопка «Вставить» видна и в кадре нажатия на неё
+    /// (поле в этом кадре уже теряет фокус).
+    text_focus_was: bool,
+    /// Текст для вставки в следующем кадре (поле сначала снова получает фокус).
+    paste: Option<String>,
+}
+
+impl Shell {
+    /// Текст буфера обмена Android (пустой — `None`).
+    fn clipboard(&self) -> Option<String> {
+        call_activity_str(&self.app, c"clipboardText", "").filter(|t| !t.is_empty())
+    }
 }
 
 impl eframe::App for Shell {
@@ -225,6 +251,18 @@ impl eframe::App for Shell {
         let pending: Vec<String> = std::mem::take(&mut *PENDING.lock().unwrap());
         if !pending.is_empty() {
             ctx.input_mut(|i| i.events.extend(pending.into_iter().map(Event::Text)));
+        }
+        // Вставка кнопкой «Вставить»: вернуть фокус полю и отдать ему текст как обычную вставку.
+        if let Some(text) = self.paste.take()
+            && let Some(id) = self.text_focus
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.input_mut(|i| i.events.push(Event::Paste(text)));
+        }
+        // Вставка от клавиатуры: как Ctrl+V на Windows (в поле — текст, на холсте — кнопки).
+        let pasted: Vec<String> = std::mem::take(&mut *PENDING_PASTE.lock().unwrap());
+        if !pasted.is_empty() {
+            ctx.input_mut(|i| i.events.extend(pasted.into_iter().map(Event::Paste)));
         }
         // «Назад» winit помечает обработанным, и Android сам окно не закроет: закрываем то, что
         // открыто поверх редактора, а если нечего — выходим. Самой кнопки egui видеть не нужно.
@@ -259,7 +297,49 @@ impl eframe::App for Shell {
         rect.min.y += top / ppp;
         rect.max.y -= bottom / ppp;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.inner.ui(ui, frame));
-        let want = ctx.egui_wants_keyboard_input();
+        // Скопированное в редакторе (текст поля, кнопки панели) — в буфер обмена Android.
+        let copied: Vec<String> = ctx.output(|o| {
+            o.commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(t) = copied.last() {
+            call_activity_str(&self.app, c"setClipboard", t);
+        }
+        let typing = ctx.text_edit_focused();
+        if typing {
+            self.text_focus = ctx.memory(|m| m.focused());
+        }
+        // У полей egui нет меню «Вставить» по долгому нажатию — кнопка над редактором, пока поле в фокусе.
+        if (typing || self.text_focus_was) && self.text_focus.is_some() {
+            let pos = egui::pos2(rect.max.x - 8.0, rect.min.y + 6.0);
+            egui::Area::new(egui::Id::unique("android_paste"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_TOP)
+                .fixed_pos(pos)
+                .show(&ctx, |ui| {
+                    let b = egui::Button::new(egui::RichText::new("Вставить").size(16.0)).min_size(egui::vec2(96.0, 34.0));
+                    if ui.add(b).on_hover_text("Вставить текст из буфера обмена Android в поле").clicked() {
+                        match self.clipboard() {
+                            Some(t) => self.paste = Some(t),
+                            // Буфер пуст — просто вернуть фокус полю.
+                            None => self.paste = Some(String::new()),
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+        }
+        self.text_focus_was = typing;
+        // Клавиатура нужна и пока поле вот-вот снова получит фокус (вставка), и пока редактор ждёт
+        // клавишу для места действия (нажали на место действия — следующая клавиша станет действием).
+        // Пока палец на экране, клавиатуру не прятать: касание отменяет ожидание клавиши, а отпускание
+        // на поле или месте действия снова её просит — без этого она бы мигала.
+        let held = self.keyboard && ctx.input(|i| i.pointer.any_down());
+        let want = ctx.egui_wants_keyboard_input() || self.paste.is_some() || self.inner.capturing() || held;
         if want != self.keyboard {
             self.keyboard = want;
             call_activity(&self.app, c"showKeyboard", want);
@@ -304,7 +384,15 @@ fn android_main(app: AndroidApp) {
         Box::new(move |cc| {
             let _ = CTX.set(cc.egui_ctx.clone());
             let opts = editor::Options { dir: dir.clone(), panel, key: None, settings };
-            Ok(Box::new(Shell { inner: editor::create(&cc.egui_ctx, opts), app, keyboard: false, dir }))
+            Ok(Box::new(Shell {
+                inner: editor::create(&cc.egui_ctx, opts),
+                app,
+                keyboard: false,
+                dir,
+                text_focus: None,
+                text_focus_was: false,
+                paste: None,
+            }))
         }),
     );
 }
