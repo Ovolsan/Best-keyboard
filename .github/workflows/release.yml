@@ -1,0 +1,175 @@
+# Выпуск: собирает BestKeyboard.exe и подписанный APK и публикует релиз на GitHub.
+# Запуск: Actions → «Выпуск» → Run workflow (метка по умолчанию — сегодняшняя дата, вида 20261231).
+#
+# Секреты репозитория (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64   — файл bestkeyboard.keystore в base64 (обязательно);
+#   ANDROID_KEYSTORE_PASSWORD — пароль хранилища (если не задан — bestkeyboard, как в android/build.ps1);
+#   ANDROID_KEY_PASSWORD      — пароль ключа (если не задан — как у хранилища);
+#   ANDROID_KEY_ALIAS         — имя ключа (если не задано — bestkeyboard).
+# Описание выпуска — из .github/release-notes.md ({tag} заменяется меткой).
+name: Выпуск
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Метка выпуска (YYYYMMDD). Пусто — сегодняшняя дата"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${INPUT_TAG// /}"
+          if [ -z "$tag" ]; then tag=$(TZ=Europe/Kyiv date +%Y%m%d); fi
+          if ! [[ "$tag" =~ ^20[0-9]{6}$ ]]; then echo "::error::Метка должна быть вида 20261231, а не «$tag»"; exit 1; fi
+          if gh api "repos/${{ github.repository }}/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Выпуск с меткой $tag уже есть: укажите другую дату"; exit 1
+          fi
+          # 20261231 → 2026.12.31 (так программа сравнивает свою версию с выпуском на GitHub)
+          version="${tag:0:4}.$((10#${tag:4:2})).$((10#${tag:6:2}))"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Выпуск $tag, версия $version" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Версия из метки
+        run: sed -i '0,/^version = ".*"/s//version = "${{ needs.prepare.outputs.version }}"/' Cargo.toml
+      - name: MinGW и Rust для Windows
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q mingw-w64
+          rustup target add x86_64-pc-windows-gnu
+      - name: Сборка exe
+        env:
+          WINDRES: x86_64-w64-mingw32-windres
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe
+          path: target/x86_64-pc-windows-gnu/release/best-keyboard.exe
+          if-no-files-found: error
+
+  android:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # номер сборки APK = число коммитов
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Версия из метки
+        shell: pwsh
+        run: |
+          $t = Get-Content Cargo.toml -Raw
+          $t = ([regex]'(?m)^version = ".*"').Replace($t, 'version = "${{ needs.prepare.outputs.version }}"', 1)
+          [IO.File]::WriteAllText("$PWD\Cargo.toml", $t)
+      - name: Ключ подписи
+        shell: pwsh
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if (-not $env:KEYSTORE_B64) {
+            Write-Host "::error::Нет секрета ANDROID_KEYSTORE_BASE64: без своего ключа APK не встанет поверх установленного."
+            exit 1
+          }
+          $ks = Join-Path $env:RUNNER_TEMP 'bestkeyboard.keystore'
+          [IO.File]::WriteAllBytes($ks, [Convert]::FromBase64String(($env:KEYSTORE_B64 -replace '\s', '')))
+          "BK_KEYSTORE=$ks" >> $env:GITHUB_ENV
+      - name: Rust для Android (NDK)
+        shell: pwsh
+        run: |
+          rustup target add aarch64-linux-android
+          $ndk = $env:ANDROID_NDK_LATEST_HOME
+          if (-not $ndk) { $ndk = Get-ChildItem (Join-Path $env:ANDROID_HOME 'ndk') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName }
+          $bin = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+          $cmd = Join-Path $bin 'aarch64-linux-android26-clang.cmd'
+          if (Test-Path $cmd) {
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cmd" >> $env:GITHUB_ENV
+            "CC_aarch64_linux_android=$cmd" >> $env:GITHUB_ENV
+          } else {
+            $clang = Join-Path $bin 'clang.exe'
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang" >> $env:GITHUB_ENV
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-Clink-arg=--target=aarch64-linux-android26" >> $env:GITHUB_ENV
+            "CC_aarch64_linux_android=$clang" >> $env:GITHUB_ENV
+            "CFLAGS_aarch64_linux_android=--target=aarch64-linux-android26" >> $env:GITHUB_ENV
+          }
+          "AR_aarch64_linux_android=$(Join-Path $bin 'llvm-ar.exe')" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'target')" >> $env:GITHUB_ENV
+          # build.ps1 ищет gcc из Rust через RUSTUP_HOME.
+          if (-not $env:RUSTUP_HOME) { "RUSTUP_HOME=$(Join-Path $env:USERPROFILE '.rustup')" >> $env:GITHUB_ENV }
+          Write-Host "NDK: $ndk"
+      - name: Шрифт подписей Comfortaa (лицензия OFL)
+        shell: pwsh
+        run: |
+          # build.ps1 берёт шрифт из settings.toml среди шрифтов Windows; на сборочной машине Comfortaa нет.
+          $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest 'https://raw.githubusercontent.com/googlefonts/comfortaa/main/fonts/TTF/Comfortaa-Regular.ttf' -OutFile (Join-Path $dir 'Comfortaa.ttf')
+      - name: Сборка APK
+        shell: pwsh
+        env:
+          BK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if (-not (Test-Path "$env:WINDIR\Fonts\SegoeIcons.ttf") -and -not (Test-Path "$env:WINDIR\Fonts\segmdl2.ttf")) {
+            Write-Host "::warning::На сборочной машине нет шрифта значков Windows: значки-коды в APK будут подписями."
+          }
+          ./android/build.ps1 -Config "$PWD\defaults"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/BestKeyboard.apk
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Файлы выпуска
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p out pack/config
+          # Архив для Windows — как в прошлых выпусках: BestKeyboard.exe и папка config с панелями по умолчанию.
+          cp art/exe/best-keyboard.exe pack/BestKeyboard.exe
+          cp defaults/settings.toml pack/config/
+          cp -r defaults/panels pack/config/
+          [ -d defaults/icons ] && cp -r defaults/icons pack/config/
+          (cd pack && zip -r -q "../out/BestKeyboard_${TAG}_x64.zip" .)
+          cp art/apk/BestKeyboard.apk "out/BestKeyboard_${TAG}_arm64.apk"
+          ls -la out
+      - name: Публикация
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          sed "s/{tag}/$TAG/g" .github/release-notes.md > notes.md
+          gh release create "$TAG" out/* --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "Best keyboard $TAG" --notes-file notes.md
+          echo "Готово: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

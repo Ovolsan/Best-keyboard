@@ -29,6 +29,11 @@ pub struct Mods {
     pub list: Vec<(u16, ModState)>,
     /// Когда последний раз касались кнопки модификатора — для двойного касания, мс.
     last_sticky: HashMap<u16, u64>,
+    /// Shift на одно нажатие включила заглавная сама (`auto_shift`), а не кнопка. Такой Shift в системе
+    /// не нажат: на Windows он добавляется к следующей клавише (`auto_on`), на Android — как любой Shift.
+    auto: bool,
+    /// Автоматический Shift сняли касанием Shift: не включать снова, пока не напечатают что-нибудь.
+    auto_dismissed: bool,
 }
 
 impl Mods {
@@ -49,6 +54,20 @@ impl Mods {
 
     /// Касание — до следующей клавиши, быстрое второе касание — фиксация, ещё касание — выключить.
     pub fn sticky(&mut self, vk: u16, now_ms: u64, double_ms: u32) -> Vec<KeyOp> {
+        // Касание Shift снимает автоматический Shift (он в системе не нажат — отпускать нечего).
+        if keys::is_shift(vk) && self.auto_on() {
+            self.set(vk, None);
+            self.set(keys::vk::VK_LSHIFT.0, None);
+            self.auto = false;
+            self.auto_dismissed = true;
+            self.last_sticky.insert(vk, now_ms);
+            return Vec::new();
+        }
+        // Другой модификатор после «. » — сочетание, а не заглавная: автоматический Shift убрать.
+        if self.auto_on() {
+            self.set(keys::vk::VK_LSHIFT.0, None);
+        }
+        self.auto = false;
         let double = self.last_sticky.get(&vk).is_some_and(|t| now_ms.saturating_sub(*t) < double_ms as u64);
         self.last_sticky.insert(vk, now_ms);
         match self.state(vk) {
@@ -89,9 +108,45 @@ impl Mods {
 
     /// После обычной клавиши модификаторы на одно нажатие отпускаются.
     pub fn release_latched(&mut self) -> Vec<KeyOp> {
-        let ops = self.list.iter().filter(|(_, s)| *s == ModState::Latched).map(|(vk, _)| KeyOp::Release(*vk)).collect();
+        let auto = std::mem::take(&mut self.auto);
+        let ops = self
+            .list
+            .iter()
+            .filter(|(vk, s)| *s == ModState::Latched && !(auto && *vk == keys::vk::VK_LSHIFT.0))
+            .map(|(vk, _)| KeyOp::Release(*vk))
+            .collect();
         self.list.retain(|(_, s)| *s != ModState::Latched);
         ops
+    }
+
+    /// Заглавная сама (`engine::autocap`): нужна — Shift на одно нажатие, если Shift ещё не включён;
+    /// больше не нужна — снять Shift, который включила она же (включённый кнопкой не трогается).
+    /// Возвращает, поменялось ли что-нибудь. Клавиш в системе не нажимает (см. `auto`).
+    /// Снятый касанием Shift снова не включается, пока не станет «не нужен» (напечатали что-то).
+    pub fn auto_shift(&mut self, want: bool) -> bool {
+        let shift = keys::vk::VK_LSHIFT.0;
+        if want {
+            // Включён Ctrl, Alt или Win — будет сочетание: заглавная не нужна.
+            let other = self.list.iter().any(|(vk, _)| keys::is_modifier(*vk) && !keys::is_shift(*vk));
+            if self.auto_dismissed || self.shift_on() || other {
+                return false;
+            }
+            self.set(shift, Some(ModState::Latched));
+            self.auto = true;
+            return true;
+        }
+        self.auto_dismissed = false;
+        let ours = self.auto_on();
+        self.auto = false;
+        if ours {
+            self.set(shift, None);
+        }
+        ours
+    }
+
+    /// Сейчас включён автоматический Shift (в системе не нажат: добавить его к следующей клавише).
+    pub fn auto_on(&self) -> bool {
+        self.auto && self.state(keys::vk::VK_LSHIFT.0) == Some(ModState::Latched)
     }
 
     /// Действие из слоя Shift уже «со Shift» по смыслу: наш Shift на это время отпускается
@@ -134,6 +189,55 @@ mod tests {
         m.sticky(VK_LCONTROL.0, 5000, 350);
         m.sticky(VK_LCONTROL.0, 6000, 350);
         assert_eq!(m.state(VK_LCONTROL.0), None);
+    }
+
+    #[test]
+    fn tap_dismisses_auto_shift() {
+        let mut m = Mods::default();
+        assert!(m.auto_shift(true));
+        // Касание Shift снимает его, в системе ничего не нажимая и не отпуская.
+        assert!(m.sticky(VK_LSHIFT.0, 1000, 350).is_empty());
+        assert!(!m.shift_on());
+        assert!(!m.auto_shift(true), "снятый не включается снова сам");
+        assert!(!m.shift_on());
+        // Напечатали букву — заглавная больше не нужна; после следующей «. » снова включается.
+        m.auto_shift(false);
+        assert!(m.auto_shift(true));
+        // Второе касание после снятия — обычный Shift на одно нажатие.
+        m.sticky(VK_LSHIFT.0, 2000, 350);
+        assert_eq!(m.sticky(VK_LSHIFT.0, 5000, 350), vec![KeyOp::Press(VK_LSHIFT.0)]);
+        assert_eq!(m.state(VK_LSHIFT.0), Some(ModState::Latched));
+    }
+
+    #[test]
+    fn auto_shift_only_takes_back_its_own() {
+        let mut m = Mods::default();
+        assert!(m.auto_shift(true));
+        assert!(m.auto_on() && m.shift_on());
+        // Автоматический Shift в системе не нажат — и отпускать его не нужно.
+        assert!(m.release_latched().is_empty());
+        assert!(!m.shift_on());
+        m.auto_shift(true);
+        assert!(m.auto_shift(false));
+        assert!(!m.shift_on());
+        // Shift, включённый кнопкой, заглавная не снимает и второй раз не включает.
+        m.sticky(VK_LSHIFT.0, 0, 350);
+        assert!(!m.auto_shift(true));
+        assert!(!m.auto_shift(false));
+        assert!(m.shift_on() && !m.auto_on());
+        m.release_latched();
+        // Касание Shift снимает автоматический, и он не включается снова, пока не напечатают что-то.
+        m.auto_shift(true);
+        assert!(m.sticky(VK_LSHIFT.0, 5000, 350).is_empty());
+        assert!(!m.shift_on());
+        assert!(!m.auto_shift(true), "сняли — не включать снова");
+        assert!(!m.shift_on());
+        m.auto_shift(false);
+        assert!(m.auto_shift(true), "напечатали — снова можно");
+        // Двойное касание после снятия не фиксирует Shift: второе касание — просто включить.
+        m.sticky(VK_LSHIFT.0, 9000, 350);
+        assert_eq!(m.sticky(VK_LSHIFT.0, 9100, 350), vec![KeyOp::Press(VK_LSHIFT.0)]);
+        assert_eq!(m.state(VK_LSHIFT.0), Some(ModState::Latched));
     }
 
     #[test]

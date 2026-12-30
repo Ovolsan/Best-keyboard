@@ -46,6 +46,9 @@ public final class EditorNative extends NativeActivity {
 
     static native void nativeText(String text);
 
+    /** Вставка от клавиатуры: текст буфера обмена Android (в Rust — как Ctrl+V). */
+    static native void nativePaste(String text);
+
     static native void nativeStartPanel(String id);
 
     static native void nativeClipboard(String text);
@@ -345,6 +348,34 @@ public final class EditorNative extends NativeActivity {
         }
     }
 
+    /** Текст буфера обмена Android ("" — пусто). */
+    static String clipText(Context c) {
+        android.content.ClipboardManager cm = (android.content.ClipboardManager) c.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip()) return "";
+        android.content.ClipData clip = cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return "";
+        CharSequence t = clip.getItemAt(0).coerceToText(c);
+        return t != null ? t.toString() : "";
+    }
+
+    /** Из Rust: текст буфера обмена сейчас (кнопки «Вставить», вставка в поле). */
+    public String clipboardText(String unused) {
+        try {
+            return clipText(this);
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    /** Из Rust: скопировали в редакторе — положить в буфер обмена Android. */
+    public String setClipboard(String text) {
+        runOnUiThread(() -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("Best keyboard", text));
+        });
+        return "";
+    }
+
     /** Из Rust: «Назад», а закрывать поверх редактора нечего — выйти (правки уже сохранены). */
     public void exit(boolean unused) {
         runOnUiThread(() -> {
@@ -411,6 +442,33 @@ public final class EditorNative extends NativeActivity {
                 public boolean performEditorAction(int action) {
                     key(KeyEvent.KEYCODE_ENTER);
                     return true;
+                }
+
+                // Вставка от клавиатуры (Ctrl+V, клавиша «Вставить», пункт меню): у egui на Android свой
+                // пустой буфер обмена, поэтому текст берётся у Android и приходит в Rust вставкой.
+                @Override
+                public boolean sendKeyEvent(KeyEvent e) {
+                    int code = e.getKeyCode();
+                    boolean paste = code == KeyEvent.KEYCODE_PASTE
+                            || (code == KeyEvent.KEYCODE_V && e.isCtrlPressed() && !e.isAltPressed())
+                            || (code == KeyEvent.KEYCODE_INSERT && e.isShiftPressed());
+                    if (!paste) return super.sendKeyEvent(e);
+                    if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) paste();
+                    return true;
+                }
+
+                @Override
+                public boolean performContextMenuAction(int id) {
+                    if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                        paste();
+                        return true;
+                    }
+                    return super.performContextMenuAction(id);
+                }
+
+                private void paste() {
+                    String t = clipText(getContext());
+                    if (!t.isEmpty()) nativePaste(t);
                 }
 
                 private void key(int code) {

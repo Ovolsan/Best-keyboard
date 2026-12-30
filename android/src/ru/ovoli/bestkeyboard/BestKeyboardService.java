@@ -72,6 +72,13 @@ public final class BestKeyboardService extends InputMethodService {
         kb.finishInputView();
     }
 
+    /** Курсор сдвинулся или текст изменился — заглавная сама (Shift в начале предложения). */
+    @Override
+    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd, int candStart, int candEnd) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candStart, candEnd);
+        kb.autoShift();
+    }
+
     @Override
     public void onUpdateCursorAnchorInfo(CursorAnchorInfo info) {
         float x = info.getInsertionMarkerHorizontal();

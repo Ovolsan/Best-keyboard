@@ -29,6 +29,9 @@ final class Native {
 
     static native String panels();
 
+    /** Заглавная сама: текст перед курсором (known — поле его дало). Возвращает команды. */
+    static native String autoShift(String before, boolean known);
+
     static native String settings();
 
     /** Новое поле ввода: сбросить модификаторы на одно нажатие и касания. */

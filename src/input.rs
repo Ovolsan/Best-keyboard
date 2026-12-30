@@ -114,9 +114,24 @@ pub fn combo(vks: &[u16]) {
 }
 
 /// Печатает текст символами Юникода — не зависит от раскладки. Перевод строки и Tab — обычными клавишами.
+/// Длинный текст идёт кусками с паузой: на слабом компьютере программа не успевает разобрать
+/// сотни знаков разом, и они путаются или теряются.
+const TEXT_CHUNK: usize = 12;
+const TEXT_PAUSE_MS: u32 = 12;
+
 pub fn text(s: &str) {
+    let chars: Vec<char> = s.chars().collect();
+    for (n, chunk) in chars.chunks(TEXT_CHUNK).enumerate() {
+        if n > 0 {
+            unsafe { windows::Win32::System::Threading::Sleep(TEXT_PAUSE_MS) };
+        }
+        text_now(chunk);
+    }
+}
+
+fn text_now(chars: &[char]) {
     let mut events = Vec::new();
-    for c in s.chars() {
+    for &c in chars {
         match c {
             '\n' => events.extend([key_event(VK_RETURN.0, false), key_event(VK_RETURN.0, true)]),
             '\t' => events.extend([key_event(VK_TAB.0, false), key_event(VK_TAB.0, true)]),

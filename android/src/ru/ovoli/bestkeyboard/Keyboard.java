@@ -232,6 +232,28 @@ final class Keyboard implements KeyboardView.Host {
         if (floats.isEmpty()) firstFloats();
         ensurePinned();
         sync();
+        autoShift();
+    }
+
+    /**
+     * Заглавная сама (если включена в настройках): Shift на одно нажатие в начале поля, новой строки и
+     * после «. », «? », «! ». Текст перед курсором берётся у поля; в адресах, почте и паролях — нет.
+     */
+    void autoShift() {
+        InputConnection ic = ime != null ? ime.getCurrentInputConnection() : null;
+        EditorInfo ei = ime != null ? ime.getCurrentInputEditorInfo() : null;
+        if (ic == null || ei == null) return;
+        int cls = ei.inputType & InputType.TYPE_MASK_CLASS;
+        int var = ei.inputType & InputType.TYPE_MASK_VARIATION;
+        boolean text = cls == InputType.TYPE_CLASS_TEXT
+                && var != InputType.TYPE_TEXT_VARIATION_URI
+                && var != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                && var != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+                && var != InputType.TYPE_TEXT_VARIATION_PASSWORD
+                && var != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                && var != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        CharSequence before = text ? ic.getTextBeforeCursor(2, 0) : null;
+        commands(null, Native.autoShift(before != null ? before.toString() : "", before != null));
     }
 
     /** Окно клавиатуры показано: поле ввода ждёт текста. */
@@ -243,6 +265,7 @@ final class Keyboard implements KeyboardView.Host {
         caretKnown = false;
         if (overlay() && conf.onFocus) showTyping();
         sync();
+        autoShift();
         refresh();
         // Значок у курсора появится, когда придёт место курсора (если клавиатуры на экране нет).
         updateCaretIcon();

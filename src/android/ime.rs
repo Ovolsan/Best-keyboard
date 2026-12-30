@@ -430,6 +430,19 @@ pub extern "system" fn Java_ru_ovoli_bestkeyboard_Native_touch(
     to_java(env, &out)
 }
 
+/// Заглавная сама: текст перед курсором (`known` — поле его дало и это обычный текст, не адрес и не
+/// пароль). В начале поля, новой строки и после «. », «? », «! » — Shift на одно нажатие, если он
+/// включён в настройках (`auto_shift`); иначе снять Shift, который включила она же. Команды для Java.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_ovoli_bestkeyboard_Native_autoShift(env: *mut JNIEnv, _c: jclass, before: jstring, known: jni_sys::jboolean) -> jstring {
+    let before = unsafe { from_java(env, before) };
+    let mut g = IME.lock().unwrap();
+    let Some(ime) = g.as_mut() else { return to_java(env, "") };
+    let want = ime.settings.auto_shift && known && (before.is_empty() || crate::engine::autocap::wants_capital(&before));
+    let changed = ime.mods.auto_shift(want);
+    to_java(env, if changed { "refresh\n" } else { "" })
+}
+
 /// Язык из меню клавиатуры (код или NEXT/PREV): сменить и вернуть команды.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ru_ovoli_bestkeyboard_Native_lang(env: *mut JNIEnv, _c: jclass, code: jstring) -> jstring {
@@ -600,7 +613,7 @@ impl Ime {
                     for a in &actions {
                         match a {
                             Action::Keys(vks) => self.combo(vks, out),
-                            Action::Text(s) => text(s, out),
+                            Action::Text(s) | Action::Paste(s) => text(s, out),
                             Action::Wait(_) => {}
                             other => self.exec(other, now, out),
                         }
@@ -670,7 +683,8 @@ impl Ime {
                 self.combo(vks, out);
                 self.mods.release_latched();
             }
-            Action::Text(s) => {
+            // На Android вставка — тот же ввод: текст уходит в поле целиком одной командой.
+            Action::Text(s) | Action::Paste(s) => {
                 text(s, out);
                 self.mods.release_latched();
             }
@@ -720,6 +734,7 @@ impl Ime {
             Action::TogglePanels => out.push_str("togglepanels\n"),
             Action::Quit => out.push_str("hidekb\n"),
             Action::Floating => out.push_str("floating\n"),
+            Action::Nothing => {}
             Action::Set(name) => match self.settings.sets.get(name) {
                 Some(ids) => {
                     let _ = writeln!(out, "set\t{}", ids.iter().map(|i| esc(i)).collect::<Vec<_>>().join("\t"));

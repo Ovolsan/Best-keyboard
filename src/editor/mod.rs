@@ -4,6 +4,8 @@
 
 mod doc;
 mod platform;
+#[cfg(windows)]
+mod window;
 
 use crate::config::{self, Color, Icon, Settings};
 use crate::action::{self, Action, Lang};
@@ -62,8 +64,20 @@ pub fn run(opts: Options) -> Result<(), String> {
             }
             return Ok(());
         }
+        let win = window::load(&opts.dir);
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([1180.0, 780.0]).with_min_inner_size([820.0, 520.0]),
+            viewport: egui::ViewportBuilder::default()
+                .with_title(TITLE)
+                .with_inner_size(win.size)
+                .with_min_inner_size([820.0, 520.0])
+                .with_maximized(win.maximized)
+                .with_fullscreen(win.fullscreen)
+                // Свой значок (иначе у окна значок egui): тот же, что у exe, 128×128 RGBA.
+                .with_icon(std::sync::Arc::new(egui::IconData {
+                    rgba: include_bytes!("../../assets/icon_128.rgba").to_vec(),
+                    width: 128,
+                    height: 128,
+                })),
             ..Default::default()
         };
         eframe::run_native(
@@ -235,6 +249,10 @@ pub struct Editor {
     error: Option<String>,
     warnings: Vec<String>,
     recording: Option<usize>,
+    /// Ждём клавишу для выбранного места действия (после нажатия на него).
+    capture: bool,
+    /// Шаги действий, которые вписывали в поля: когда из полей уйдут, один знак в шаге станет `typed_step`.
+    typed: Vec<TypedStep>,
     icon_picker: bool,
     /// Куда ставить значок, выбранный в окне значков.
     icon_target: IconTarget,
@@ -286,6 +304,8 @@ impl Editor {
             error: None,
             warnings: Vec::new(),
             recording: None,
+            capture: false,
+            typed: Vec::new(),
             icon_picker: false,
             icon_target: IconTarget::Key(LayerSel::default()),
             shift_layer: false,
@@ -356,6 +376,8 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.recording = None;
+        self.capture = false;
+        self.typed.clear();
         self.dirty_at = None;
     }
 
@@ -587,6 +609,26 @@ impl Editor {
         self.tab = Tab::Settings;
     }
 
+    /// Из поля шага ушли: если в нём один знак — пусть кнопка и показывает, и печатает именно его.
+    fn finish_typed(&mut self) {
+        for t in std::mem::take(&mut self.typed) {
+            let Some(k) = self.doc.as_mut().and_then(|d| d.panel.keys.get_mut(t.key)) else { continue };
+            if let Some(step) = k.layer_slot_mut(&t.sel, t.slot).steps.get_mut(t.step)
+                && let Some(new) = single_char_step(step, t.lang.as_deref())
+                && new != *step
+            {
+                *step = new;
+            }
+            k.prune_layers();
+        }
+    }
+
+    /// Редактор ждёт клавишу для места действия: на Android для неё нужна клавиатура на экране.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn capturing(&self) -> bool {
+        self.capture
+    }
+
     /// Кнопка «Назад» (Android): закрыть то, что открыто поверх, — меню, вопрос, окно значков,
     /// запись сочетания. `false` — закрывать нечего, пора выйти из редактора.
     pub fn back(&mut self, ctx: &egui::Context) -> bool {
@@ -602,6 +644,8 @@ impl Editor {
             self.icon_picker = false;
         } else if self.recording.is_some() {
             self.recording = None;
+        } else if self.capture {
+            self.capture = false;
         } else {
             // Выход: правки последних долей секунды ещё не записаны — записать сейчас.
             if self.dirty_at.is_some() {
@@ -620,7 +664,21 @@ impl Editor {
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        window::track(&ctx, &self.dir);
         PREVIEW.set(self.preview_layout());
+        // Ожидание клавиши для места действия кончается любым касанием или щелчком (кроме самого места
+        // действия: оно включает ожидание снова), сменой вкладки и снятием выделения.
+        if self.capture && (self.tab != Tab::Panels || self.selected.is_empty() || ctx.input(|i| i.pointer.any_pressed())) {
+            self.capture = false;
+        }
+        // Пока ждём клавишу, Tab не переводит фокус (иначе он уйдёт в поле, и клавиша туда же).
+        if self.capture {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        if !self.typed.is_empty() && !ctx.text_edit_focused() {
+            self.finish_typed();
+        }
         self.shortcuts(&ctx);
         self.settings.updates.tick(&ctx, &self.dir, self.settings.values.check_updates);
 
@@ -677,7 +735,7 @@ impl eframe::App for Editor {
 
 impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Panels || self.recording.is_some() {
+        if self.tab != Tab::Panels || self.recording.is_some() || self.capture {
             return;
         }
         let typing = ctx.text_edit_focused();
@@ -790,6 +848,7 @@ impl Editor {
         let len = d.panel.keys.len();
         for i in sel.into_iter().rev().filter(|&i| i < len) {
             d.remove_key(i);
+            self.typed.clear();
         }
     }
 
@@ -1339,6 +1398,7 @@ impl Editor {
         let Some(&i) = self.selected.first() else { return };
         let grid = self.grid;
         let Some(d) = self.doc.as_mut() else { return };
+        let panel_lang = d.panel.lang.clone();
         if i >= d.panel.keys.len() {
             self.selected.clear();
             return;
@@ -1374,6 +1434,7 @@ impl Editor {
             }
             Some("del") => {
                 d.remove_key(i);
+                self.typed.clear();
                 self.selected.clear();
                 return;
             }
@@ -1407,9 +1468,9 @@ impl Editor {
         let sel = LayerSel { lang: self.layer_lang.clone(), shift: self.shift_layer };
         if !sel.is_base() {
             ui.weak(match (&sel.lang, sel.shift) {
-                (None, _) => "Что кнопка показывает и делает, пока включён Shift. Пустое — как в обычном слое, с нажатым Shift.".to_string(),
+                (None, _) => "Что кнопка показывает и делает, пока включён Shift. Пустое нажатие — как в обычном слое, с нажатым Shift; пустой свайп с Shift ничего не делает.".to_string(),
                 (Some(l), false) => format!("Только в раскладке {l}. Пустое — как в общем слое."),
-                (Some(l), true) => format!("В раскладке {l} с Shift. Пустое — из общего слоя Shift, затем из слоя {l}, затем из обычного."),
+                (Some(l), true) => format!("В раскладке {l} с Shift. Пустое нажатие — из общего слоя Shift, затем из слоя {l}, затем из обычного; пустой свайп — только из общего слоя Shift."),
             });
             if !(self.slot == Slot::Tap || self.slot.is_swipe()) {
                 self.slot = Slot::Tap;
@@ -1418,7 +1479,7 @@ impl Editor {
         let mut pick_icon = false;
         egui::Grid::new("key_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Подпись");
-            let hint = if sel.is_base() { "из действия".to_string() } else { format!("сейчас: {}", face_text(k, &sel)) };
+            let hint = if sel.is_base() { "из действия" } else { "своя подпись" };
             let mut label = k.layer_label(&sel).cloned().unwrap_or_default();
             let before = label.clone();
             ui.add(egui::TextEdit::singleline(&mut label).hint_text(hint).desired_width(180.0));
@@ -1531,33 +1592,34 @@ impl Editor {
         ui.heading(if sel.is_base() { "Действия".to_string() } else { format!("Действия: {}", sel.title()) });
         ui.weak("Центр — нажатие, по краям — свайпы в эту сторону.");
         let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
+        // Нажали на место действия — следующая клавиша клавиатуры станет его действием (`capture`).
+        let mut picked = false;
         egui::Grid::new("slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    let inherited = k.inherited(&sel, slot).filter(|_| !sel.is_base()).map(|(a, from)| act_text(a, held_shift(&sel, &from)));
-                    slot_button(ui, k.layer_slot(&sel, slot), inherited, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    // Клетка слоя показывает только своё: пустая — пусто (что сработает по умолчанию, не показывается).
+                    picked |= slot_button(ui, k.layer_slot(&sel, slot), None, slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
+        // Язык, в котором набранная буква остаётся клавишей: слой раскладки или клавиатура раскладки.
+        let typed_lang = sel.lang.clone().or_else(|| panel_lang.clone());
         if !sel.is_base() {
+            if picked {
+                begin_capture(ui, &mut self.capture, &mut self.recording);
+            }
             ui.separator();
             let slot = self.slot;
             ui.strong(format!("{} ({})", slot.title(), sel.title()));
-            let inherited = k.inherited(&sel, slot).map(|(a, from)| (a.clone(), from));
-            if let Some((a, from)) = inherited.filter(|_| k.layer_slot(&sel, slot).is_empty()) {
-                let held = held_shift(&sel, &from);
-                ui.horizontal_wrapped(|ui| {
-                    let how = if held { " с нажатым Shift" } else { "" };
-                    ui.weak(format!("Сейчас: «{}» — из слоя «{}»{how}. Впишите своё, чтобы заменить.", act_text(&a, held), from.title()));
-                    if ui.small_button("Взять для правки").on_hover_text("Скопировать действие сюда — так, как оно работает сейчас").clicked() {
-                        let steps = if held { a.steps.iter().map(|s| with_shift(s)).collect() } else { a.steps.clone() };
-                        *k.layer_slot_mut(&sel, slot) = Act { steps, ..a.clone() };
-                    }
-                });
-            }
             let mut want_icon = false;
-            action_editor(ui, k.layer_slot_mut(&sel, slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+            let mut edited = None;
+            scoped(ui, ("act", i, sel.lang.clone(), sel.shift, slot as usize), |ui| {
+                action_editor(ui, k.layer_slot_mut(&sel, slot), slot.is_swipe(), &mut self.recording, &mut self.capture, typed_lang.as_deref(), &mut edited, &mut want_icon)
+            });
+            if let Some(step) = edited {
+                remember_typed(&mut self.typed, TypedStep { key: i, sel: sel.clone(), slot, step, lang: typed_lang.clone() });
+            }
             k.prune_layers();
             if want_icon {
                 self.icon_target = IconTarget::Slot(sel, slot);
@@ -1567,12 +1629,12 @@ impl Editor {
         }
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw] {
-                slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 28.0));
+                picked |= slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 28.0));
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                picked |= slot_button(ui, k.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         if k.has_slider() {
@@ -1600,8 +1662,17 @@ impl Editor {
             }
             _ => {}
         }
+        if picked {
+            begin_capture(ui, &mut self.capture, &mut self.recording);
+        }
         let mut want_icon = false;
-        action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+        let mut edited = None;
+        scoped(ui, ("act", i, slot as usize), |ui| {
+            action_editor(ui, k.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut self.capture, typed_lang.as_deref(), &mut edited, &mut want_icon)
+        });
+        if let Some(step) = edited {
+            remember_typed(&mut self.typed, TypedStep { key: i, sel: LayerSel::default(), slot, step, lang: typed_lang.clone() });
+        }
         if want_icon {
             self.icon_target = IconTarget::Slot(LayerSel::default(), slot);
             self.icon_picker = true;
@@ -1738,17 +1809,18 @@ impl Editor {
         ui.heading("Действия для всех");
         ui.weak("Показаны действия первой выделенной кнопки. Изменённое место (например, свайп вверх) запишется во все.");
         let grid3 = [[Slot::NW, Slot::N, Slot::NE], [Slot::W, Slot::Tap, Slot::E], [Slot::SW, Slot::S, Slot::SE]];
+        let mut picked = false;
         egui::Grid::new("multi_slots").spacing([4.0, 4.0]).show(ui, |ui| {
             for row in grid3 {
                 for slot in row {
-                    slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 34.0));
+                    picked |= slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(108.0, 34.0));
                 }
                 ui.end_row();
             }
         });
         ui.horizontal_wrapped(|ui| {
             for slot in [Slot::Long, Slot::Cw, Slot::Ccw, Slot::SlideLeft, Slot::SlideRight, Slot::SlideUp, Slot::SlideDown] {
-                slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
+                picked |= slot_button(ui, proto.slot(slot), None, slot, &mut self.slot, Vec2::new(80.0, 28.0));
             }
         });
         ui.separator();
@@ -1757,8 +1829,15 @@ impl Editor {
         if differs(&|k| format!("{:?}", k.slot(slot))) {
             ui.weak("У выделенных кнопок здесь разные действия.");
         }
+        if picked {
+            begin_capture(ui, &mut self.capture, &mut self.recording);
+        }
         let mut want_icon = false;
-        action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut want_icon);
+        let typed_lang = d.panel.lang.clone();
+        // Несколько кнопок сразу: вписанный знак остаётся как вписан (его можно поправить у каждой кнопки).
+        scoped(ui, ("multi", slot as usize), |ui| {
+            action_editor(ui, proto.slot_mut(slot), slot.is_swipe(), &mut self.recording, &mut self.capture, typed_lang.as_deref(), &mut None, &mut want_icon)
+        });
         if want_icon {
             self.icon_target = IconTarget::Slot(LayerSel::default(), slot);
             self.icon_picker = true;
@@ -1943,7 +2022,23 @@ impl Editor {
 
 /// Кнопка места действия в сетке 3×3: подпись — само действие.
 /// `inherited` — для слоёв Shift и раскладок: что сработает на этом месте, если своё не задано.
-fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<String>, slot: Slot, current: &mut Slot, size: Vec2) {
+fn remember_typed(list: &mut Vec<TypedStep>, t: TypedStep) {
+    if !list.iter().any(|o| o.key == t.key && o.sel == t.sel && o.slot == t.slot && o.step == t.step) {
+        list.push(t);
+    }
+}
+
+/// Где вписывают шаг действия: кнопка, слой, место действия, номер шага и язык (см. `typed_step`).
+struct TypedStep {
+    key: usize,
+    sel: LayerSel,
+    slot: Slot,
+    step: usize,
+    lang: Option<String>,
+}
+
+/// Кнопка места действия; `true` — на неё нажали.
+fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<String>, slot: Slot, current: &mut Slot, size: Vec2) -> bool {
     let arrow = match slot {
         Slot::Tap => "●",
         Slot::Long => "⏱",
@@ -1974,13 +2069,46 @@ fn slot_button(ui: &mut egui::Ui, a: &Act, inherited: Option<String>, slot: Slot
         None => slot.title().to_string(),
     };
     let b = egui::Button::new(rich).selected(*current == slot).min_size(size);
-    if ui.add(b).on_hover_text(hover).clicked() {
+    let clicked = ui.add(b).on_hover_text(format!("{hover}\nНажмите и затем клавишу на клавиатуре — она станет действием")).clicked();
+    if clicked {
         *current = slot;
     }
+    clicked
+}
+
+/// После нажатия на место действия следующая клавиша клавиатуры записывается в него (без щелчка по полю).
+/// Клавиши этого кадра не в счёт: место могли «нажать» Enter или пробелом.
+fn begin_capture(ui: &egui::Ui, capture: &mut bool, recording: &mut Option<usize>) {
+    *capture = true;
+    *recording = None;
+    ui.memory_mut(|m| m.stop_text_input());
+    ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
+}
+
+/// Часть окна с постоянным id. Строки, которые то появляются, то исчезают выше (подсказки, «Нажмите
+/// клавишу…»), иначе сдвигают автоматические id всего, что ниже, — и щелчок, начатый в одном кадре,
+/// egui отдаёт в следующем другому виджету (тому, что получил прежний id).
+fn scoped<R>(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let id = ui.scope_id().with(salt);
+    ui.scope_builder(egui::UiBuilder::new().scope_id(id), add).inner
 }
 
 /// Редактор цепочки шагов одного действия.
-fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut Option<usize>, want_icon: &mut bool) {
+/// `capture` — нажали на место действия: следующая клавиша клавиатуры записывается сюда без щелчка по полю.
+/// `lang` — язык слоя кнопки или клавиатуры раскладки: в нём набранная буква этого языка остаётся клавишей.
+/// `edited` — номер шага, который сейчас вписывают в поле (после ухода из поля один знак в нём станет
+/// `typed_step`: это делает `Editor::finish_typed`, ведь поля к тому времени может уже не быть на экране).
+#[allow(clippy::too_many_arguments)]
+fn action_editor(
+    ui: &mut egui::Ui,
+    a: &mut Act,
+    labeled: bool,
+    recording: &mut Option<usize>,
+    capture: &mut bool,
+    lang: Option<&str>,
+    edited: &mut Option<usize>,
+    want_icon: &mut bool,
+) {
     if a.steps.is_empty() {
         a.steps.push(String::new());
     }
@@ -1993,20 +2121,7 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
                     if key == Key::Escape && !modifiers.any() {
                         return Some(None);
                     }
-                    key_name(key).map(|name| {
-                        let mut parts = Vec::new();
-                        if modifiers.ctrl {
-                            parts.push("ctrl");
-                        }
-                        if modifiers.shift {
-                            parts.push("shift");
-                        }
-                        if modifiers.alt {
-                            parts.push("alt");
-                        }
-                        parts.push(name);
-                        Some(parts.join("+"))
-                    })
+                    key_name(key).map(|name| Some(combo_text(modifiers, name)))
                 }
                 // Ctrl+C / X / V egui присылает не нажатием клавиши, а командой буфера обмена.
                 egui::Event::Copy => Some(Some("ctrl+c".into())),
@@ -2026,43 +2141,120 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
             None => {}
         }
     }
+    // Нажали на место действия: первая же клавиша становится его действием. Знак — такой, как набран
+    // (в любой раскладке), служебная клавиша и сочетание — по имени. Поле в фокусе — набор идёт в поле.
+    // Записали клавишу — дальше набор идёт в само поле (курсор в конце): можно допечатать.
+    let mut focus_first = false;
+    if *capture {
+        if ui.ctx().text_edit_focused() || recording.is_some() {
+            *capture = false;
+        } else {
+            match ui.ctx().input(|i| captured_step(&i.events, lang)) {
+                Some(Some(step)) => {
+                    // В цепочке заменяется первый шаг, остальные остаются.
+                    a.steps[0] = step;
+                    *capture = false;
+                    focus_first = true;
+                }
+                Some(None) => *capture = false,
+                None => {}
+            }
+        }
+    }
+    if *capture {
+        ui.colored_label(Color32::from_rgb(240, 200, 90), "Нажмите клавишу — она станет этим действием (Esc — отмена)");
+    }
     let mut remove = None;
+    let mut insert = None;
     for (n, step) in a.steps.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let rec = *recording == Some(n);
-            let edit = egui::TextEdit::singleline(step).desired_width(190.0).hint_text("ctrl+c, text:привет, panel:numpad");
-            ui.add_enabled(!rec, edit);
-            let trimmed = step.trim();
-            if !trimmed.is_empty() {
-                match action::parse(trimmed) {
-                    Ok(_) => ui.colored_label(Color32::from_rgb(110, 200, 120), "✔"),
-                    Err(e) => ui.colored_label(Color32::from_rgb(255, 120, 100), "⚠").on_hover_text(e),
+        // Строки шагов, подсказки и кнопки ниже — со своими постоянными id (см. `scoped`).
+        scoped(ui, ("step", n), |ui| {
+            ui.horizontal(|ui| {
+                let rec = *recording == Some(n);
+                let id = ui.make_persistent_id(("step_edit", n));
+                // Вставили многострочный текст в поле клавиши: однострочное поле съело бы переносы строк —
+                // шаг сразу становится текстом с переносами.
+                if !text_step(step)
+                    && ui.memory(|m| m.has_focus(id))
+                    && let Some(t) = ui.input_mut(|i| {
+                        let at = i.events.iter().position(|e| matches!(e, egui::Event::Paste(t) if t.trim_end_matches(['\n', '\r']).contains('\n')))?;
+                        match i.events.remove(at) {
+                            egui::Event::Paste(t) => Some(t),
+                            _ => None,
+                        }
+                    })
+                {
+                    *step = pasted_step(&t.replace("\r\n", "\n"), lang);
+                }
+                // Текст (`text:`, `paste:`) — в многострочном поле: переносы строк остаются (Enter — новая строка).
+                let edit = if text_step(step) {
+                    egui::TextEdit::multiline(step).desired_rows(1).desired_width(320.0)
+                } else {
+                    egui::TextEdit::singleline(step).desired_width(190.0).hint_text("ctrl+c, text:привет, panel:numpad")
                 };
-            }
-            let rec_text = if rec { "Нажмите сочетание…" } else { "⏺" };
-            if ui.selectable_label(rec, rec_text).on_hover_text("Записать сочетание клавиш (Esc — отмена)").clicked() {
-                *recording = if rec { None } else { Some(n) };
-                ui.memory_mut(|m| m.stop_text_input());
-            }
-            if ui.small_button("✕").on_hover_text("Убрать шаг").clicked() {
-                remove = Some(n);
-            }
+                let resp = ui.add_enabled(!rec, edit.id(id));
+                if focus_first && n == 0 {
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(step.chars().count());
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), resp.id);
+                    resp.request_focus();
+                }
+                // Вписали один знак — он и показывается, и печатается (как набран), см. `typed_step`.
+                // Меняется, когда из поля ушли: пока его набирают, «t» — ещё не «text:…».
+                if resp.changed() && resp.has_focus() {
+                    *edited = Some(n);
+                }
+                let trimmed = step.trim();
+                if !trimmed.is_empty() {
+                    match action::parse(trimmed) {
+                        Ok(_) => ui.colored_label(Color32::from_rgb(110, 200, 120), "✔"),
+                        Err(e) => ui.colored_label(Color32::from_rgb(255, 120, 100), "⚠").on_hover_text(e),
+                    };
+                }
+                let rec_text = if rec { "Нажмите сочетание…" } else { "⏺" };
+                if ui.selectable_label(rec, rec_text).on_hover_text("Записать сочетание клавиш (Esc — отмена)").clicked() {
+                    *recording = if rec { None } else { Some(n) };
+                    *capture = false;
+                    ui.memory_mut(|m| m.stop_text_input());
+                }
+                // На телефоне у полей egui нет меню «Вставить»: кнопка берёт текст из буфера обмена Android.
+                if platform::PASTE_BUTTONS
+                    && ui.small_button("Вставить").on_hover_text("Вставить из буфера обмена: один знак — он сам, иначе действие или текст").clicked()
+                    && let Some(t) = platform::clipboard_text().filter(|t| !t.is_empty())
+                {
+                    *step = pasted_step(&t, lang);
+                }
+                if ui.small_button("+").on_hover_text("Вставить пустой шаг перед этим").clicked() {
+                    insert = Some(n);
+                }
+                if ui.small_button("✕").on_hover_text("Убрать шаг").clicked() {
+                    remove = Some(n);
+                }
+            });
         });
+    }
+    if let Some(n) = insert {
+        a.steps.insert(n, String::new());
+        *recording = None;
+        if let Some(e) = edited.as_mut().filter(|e| **e >= n) {
+            *e += 1;
+        }
     }
     if let Some(n) = remove {
         a.steps.remove(n);
         *recording = None;
     }
-    // Клавиша печатает разное в разных раскладках (Shift+2: «@» и «"») — показать и предложить текст.
+    // Клавиша печатает разное в разных раскладках (Shift+2: «@» и «"», «,» и «б») — показать и
+    // предложить текст. И для нажатия, и для свайпов: что выбрали, то и печатается в любой раскладке.
     let mut make_text = None;
-    for (n, step) in a.steps.iter().enumerate() {
-        let (shifted, variants) = layout_variants(step);
-        // Буквы и так должны следовать раскладке; подсказка — для знаков на свайпах и с Shift.
-        if !(labeled || shifted) || variants.iter().all(|(_, c)| c.chars().all(char::is_alphabetic)) {
+    scoped(ui, "to_text", |ui| { for (n, step) in a.steps.iter().enumerate() {
+        let (_, variants) = layout_variants(step);
+        // Буквы и так должны следовать раскладке; подсказка — для знаков (и знаков с буквами: «,» и «б»).
+        if variants.iter().all(|(_, c)| c.chars().all(char::is_alphabetic)) {
             continue;
         }
         let mut distinct: Vec<&String> = variants.iter().map(|(_, c)| c).collect();
-        distinct.dedup();
         distinct.sort();
         distinct.dedup();
         if distinct.len() < 2 {
@@ -2078,10 +2270,29 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
             }
         });
     }
+    });
     if let Some((n, c)) = make_text {
         a.steps[n] = format!("text:{c}");
     }
-    ui.horizontal(|ui| {
+    // Обратно: знак-текст, у которого есть своя клавиша, можно снова сделать зависящим от раскладки.
+    let mut make_key = None;
+    scoped(ui, "to_key", |ui| { for (n, step) in a.steps.iter().enumerate() {
+        let Some(key) = key_step_for_text(step) else { continue };
+        let (_, variants) = layout_variants(&key);
+        let list: Vec<String> = variants.iter().map(|(l, c)| format!("{l} «{c}»")).collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("«{}» печатается одинаково в любой раскладке.", step.trim().trim_start_matches("text:")));
+            let hover = if list.is_empty() { format!("Клавиша «{key}»") } else { format!("Клавиша «{key}»: {}", list.join(", ")) };
+            if ui.small_button("Зависит от раскладки").on_hover_text(hover).clicked() {
+                make_key = Some((n, key.clone()));
+            }
+        });
+    }
+    });
+    if let Some((n, k)) = make_key {
+        a.steps[n] = k;
+    }
+    scoped(ui, "add", |ui| ui.horizontal(|ui| {
         if ui.button("+ шаг").on_hover_text("Цепочка: шаги выполняются по очереди").clicked() {
             a.steps.push(String::new());
         }
@@ -2096,8 +2307,11 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
                 }
             }
         });
-        let picked = ui.menu_button("Символ ▾", symbol_picker);
-        if let Some(c) = picked.inner.flatten() {
+        // Окно знаков закрывается только щелчком снаружи: иначе щелчок по полю «Любой» сразу его закрывал
+        // (у меню egui по умолчанию закрывает любой щелчок, и внутри тоже). Выбранный знак закрывает сам.
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (picked_button, picked) = egui::containers::menu::MenuButton::new("Символ ▾").config(config).ui(ui, symbol_picker);
+        if let Some(c) = picked.and_then(|p| p.inner) {
             // Один шаг — знак его заменяет; в цепочке — встаёт в пустой шаг или добавляется в конец.
             let step = symbol_step(&c);
             if a.steps.len() <= 1 {
@@ -2108,16 +2322,22 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
                 a.steps.push(step);
             }
         }
-        picked.response.on_hover_text("Вставить знак из таблицы — он напечатается одинаково в любой раскладке");
-    });
+        picked_button.on_hover_text("Вставить знак из таблицы — он напечатается одинаково в любой раскладке");
+    }));
     if labeled {
-        ui.horizontal(|ui| {
+        scoped(ui, "label", |ui| ui.horizontal(|ui| {
             ui.label("Подпись в углу:");
             let mut label = a.label.clone().unwrap_or_default();
             ui.add(egui::TextEdit::singleline(&mut label).hint_text("из действия").desired_width(120.0));
+            if platform::PASTE_BUTTONS
+                && ui.small_button("Вставить").on_hover_text("Вставить из буфера обмена").clicked()
+                && let Some(t) = platform::clipboard_text()
+            {
+                label.push_str(t.trim_end_matches(['\n', '\r']));
+            }
             a.label = (!label.is_empty()).then_some(label);
-        });
-        ui.horizontal(|ui| {
+        }));
+        scoped(ui, "icon", |ui| ui.horizontal(|ui| {
             ui.label("Значок в углу:");
             if ui.button(icon_button_text(a.icon.as_deref())).clicked() {
                 *want_icon = true;
@@ -2125,7 +2345,7 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
             if a.icon.is_some() && ui.small_button("✕").on_hover_text("Убрать значок").clicked() {
                 a.icon = None;
             }
-        });
+        }));
     }
     // Пустое поле для ввода — только на экране: в модели пустое действие остаётся пустым,
     // иначе простой просмотр кнопки считался бы правкой.
@@ -2134,8 +2354,128 @@ fn action_editor(ui: &mut egui::Ui, a: &mut Act, labeled: bool, recording: &mut 
     }
     ui.add_space(4.0);
     ui.collapsing("Что можно написать", |ui| {
-        ui.label("ctrl+c, shift+f5, enter, a, с — клавиши и сочетания (символ зависит от раскладки)\ntext:вс  — напечатать текст как есть, в любой раскладке\n@, №, ~ — один знак не с клавиш: тоже текст\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные");
+        ui.label("ctrl+c, shift+f5, enter, a — клавиши и сочетания (буква и цифра зависят от раскладки)\nб, ю, «,», «.», «;» — один вписанный знак печатается как есть, в любой раскладке (кнопка «Зависит от раскладки» делает его клавишей)\ntext:вс  — напечатать текст как есть, в любой раскладке\npaste:длинный текст — вставить через буфер обмена (Ctrl+V) сразу целиком: надёжнее text: для длинного текста на слабом компьютере; прежний текст буфера потом возвращается\n@, №, ~ — один знак не с клавиш: тоже текст\nmod:shift — на одно нажатие (двойное — фиксация)\ntoggle:ctrl — держать до повторного касания\nhold:space — держать, пока кнопку держат\npress:shift / release:shift — нажать и отпустить в цепочке\nwait:200 — пауза, мс\nrun:calc.exe — запустить команду\npanel:id, show:id, hide:id, switch:id — панели\nset:Имя — набор панелей\nlang — следующий язык, lang:prev — предыдущий, lang:ru / lang:en — конкретный\nscale:1.5 — масштаб панели, scale:1,1.5,2 — по кругу, scale:+ / scale:- — крупнее / мельче\npanels, menu, move, hide, edit — служебные\n\nНажмите на место действия (центр, свайп…) и затем клавишу на клавиатуре — она запишется сюда.");
     });
+}
+
+/// Сочетание по модификаторам и имени клавиши: `ctrl+shift+f5`.
+fn combo_text(m: &egui::Modifiers, name: &str) -> String {
+    let mut parts = Vec::new();
+    if m.ctrl || m.mac_cmd {
+        parts.push("ctrl");
+    }
+    if m.shift {
+        parts.push("shift");
+    }
+    if m.alt {
+        parts.push("alt");
+    }
+    parts.push(name);
+    parts.join("+")
+}
+
+/// Клавиша, нажатая после выбора места действия: `Some(Some(шаг))` — записать, `Some(None)` — Esc,
+/// `None` — клавиши ещё не было. Знаки берутся из текста (их символ — тот, что набран в своей
+/// раскладке), служебные клавиши и сочетания с Ctrl/Alt — по имени.
+fn captured_step(events: &[egui::Event], lang: Option<&str>) -> Option<Option<String>> {
+    for e in events {
+        match e {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers, .. } => {
+                let key = physical_key.unwrap_or(*key);
+                if key == Key::Escape && !modifiers.any() {
+                    return Some(None);
+                }
+                let Some(name) = key_name(key) else { continue };
+                if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                    return Some(Some(combo_text(modifiers, name)));
+                }
+                // Служебная клавиша (Enter, F5, стрелка, пробел…): текста у неё нет.
+                if name.chars().count() > 1 {
+                    return Some(Some(combo_text(modifiers, name)));
+                }
+            }
+            egui::Event::Text(t) if !t.is_empty() => {
+                return Some(Some(pasted_step(t, lang)));
+            }
+            egui::Event::Copy => return Some(Some("ctrl+c".into())),
+            egui::Event::Cut => return Some(Some("ctrl+x".into())),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => return Some(Some("ctrl+v".into())),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Шаг для одного набранного знака — чтобы кнопка показывала и печатала именно его:
+/// латинская буква и цифра — клавиша (как буквы клавиатуры: следуют раскладке, работают с Ctrl),
+/// буква языка `lang` на своей клавише — тоже клавиша, пробел — `space`, остальное (знаки, буквы
+/// других раскладок: «б» на клавише «,») — текст, одинаковый в любой раскладке.
+fn typed_step(c: char, lang: Option<&str>) -> String {
+    if c == ' ' {
+        return "space".into();
+    }
+    if c.is_ascii_alphanumeric() {
+        return if c.is_ascii_uppercase() { format!("shift+{}", c.to_ascii_lowercase()) } else { c.to_string() };
+    }
+    let s = c.to_string();
+    if let Some(l) = lang
+        && let Ok(Action::Keys(vks)) = action::parse(&s)
+        && let [vk] = vks[..]
+    {
+        if keys::char_for(vk, l, false, false).as_deref() == Some(s.as_str()) {
+            return s.to_lowercase();
+        }
+        if keys::char_for(vk, l, true, false).as_deref() == Some(s.as_str()) {
+            return format!("shift+{}", s.to_lowercase());
+        }
+    }
+    symbol_step(&s)
+}
+
+/// Поле шага, в котором оказался один знак, — шаг для него (`typed_step`); иначе `None`.
+fn single_char_step(step: &str, lang: Option<&str>) -> Option<String> {
+    if step == " " {
+        return Some("space".into());
+    }
+    let mut chars = step.trim().chars();
+    let c = chars.next()?;
+    chars.next().is_none().then(|| typed_step(c, lang))
+}
+
+/// Шаг из вставленного текста: один знак — как набранный, готовое действие — как есть, иначе — текст.
+/// Шаг-текст (`text:`, `paste:` или уже с переносами строк): его поле многострочное.
+fn text_step(step: &str) -> bool {
+    let head: String = step.trim_start().chars().take(6).collect::<String>().to_lowercase();
+    step.contains('\n') || head.starts_with("text:") || head.starts_with("paste:")
+}
+
+fn pasted_step(t: &str, lang: Option<&str>) -> String {
+    let t = t.trim_end_matches(['\n', '\r']);
+    if t.chars().count() == 1 {
+        return single_char_step(t, lang).unwrap_or_else(|| typed_step(' ', lang));
+    }
+    if !t.contains('\n') && !t.trim().is_empty() && action::parse(t).is_ok() {
+        return t.to_string();
+    }
+    format!("text:{t}")
+}
+
+/// Знак-текст (`text:б`, `б`), у которого есть своя клавиша: шаг-клавиша для него (символ по раскладке).
+fn key_step_for_text(step: &str) -> Option<String> {
+    let Ok(Action::Text(t)) = action::parse(step) else { return None };
+    let mut chars = t.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() || c.is_whitespace() {
+        return None;
+    }
+    let s = c.to_lowercase().to_string();
+    match action::parse(&s) {
+        // Заглавная — та же клавиша с Shift.
+        Ok(Action::Keys(vks)) if vks.len() == 1 && !keys::is_modifier(vks[0]) => {
+            Some(if c.is_uppercase() { format!("shift+{s}") } else { s })
+        }
+        _ => None,
+    }
 }
 
 /// Таблица частых знаков для действий: печатаются как текст, одинаково в любой раскладке.
@@ -2170,6 +2510,13 @@ fn symbol_picker(ui: &mut egui::Ui) -> Option<String> {
     ui.horizontal(|ui| {
         ui.label("Любой:");
         ui.add(egui::TextEdit::singleline(&mut any).hint_text("знак или код U+2014").desired_width(130.0));
+        // На телефоне меню «Вставить» у поля нет: знак из буфера обмена — этой кнопкой.
+        if platform::PASTE_BUTTONS
+            && ui.small_button("Из буфера").on_hover_text("Взять знак из буфера обмена Android").clicked()
+            && let Some(t) = platform::clipboard_text()
+        {
+            any = t.trim_end_matches(['\n', '\r']).to_string();
+        }
         let parsed = parse_symbol(&any);
         let text = format!("Вставить {}", parsed.as_deref().unwrap_or(""));
         if ui.add_enabled(parsed.is_some(), egui::Button::new(text)).clicked() {
@@ -2177,7 +2524,7 @@ fn symbol_picker(ui: &mut egui::Ui) -> Option<String> {
         }
     });
     ui.data_mut(|d| d.insert_temp(id, any));
-    if ui.button("Таблица символов Windows…").on_hover_text("Найдите знак, нажмите «Копировать» и вставьте его (Ctrl+V) в поле «Любой»").clicked() {
+    if cfg!(windows) && ui.button("Таблица символов Windows…").on_hover_text("Найдите знак, нажмите «Копировать» и вставьте его (Ctrl+V) в поле «Любой»").clicked() {
         let _ = std::process::Command::new("charmap.exe").spawn();
     }
     if chosen.is_some() {
@@ -2207,6 +2554,7 @@ fn symbol_step(c: &str) -> String {
 
 const TEMPLATES: &[(&str, &str)] = &[
     ("text:", "Напечатать текст"),
+    ("paste:", "Вставить текст сразу (через буфер обмена)"),
     ("mod:shift", "Модификатор на одно нажатие"),
     ("toggle:ctrl", "Держать до повторного касания"),
     ("hold:space", "Держать, пока кнопку держат"),
@@ -2306,12 +2654,6 @@ fn act_text(a: &Act, held: bool) -> String {
     }
 }
 
-/// Что сейчас написано на кнопке в слое: своя подпись или подпись по действию.
-fn face_text(k: &EdKey, sel: &LayerSel) -> String {
-    let (label, _, tap) = k.face(sel);
-    label.cloned().unwrap_or_else(|| tap.map(|(a, from)| act_text(a, held_shift(sel, &from))).unwrap_or_default())
-}
-
 /// Символ клавиши в раскладке предпросмотра (с Shift или без); `None` — служебная клавиша или раскладки нет.
 fn preview_char(vk: u16, shift: bool) -> Option<String> {
     let h = PREVIEW.get();
@@ -2375,6 +2717,7 @@ fn pretty(step: &str) -> String {
         // Один знак — как на панели, без кавычек; слово — в кавычках, чтобы было видно, что это текст.
         Ok(Action::Text(t)) if t.trim().chars().count() == 1 => t.trim().to_string(),
         Ok(Action::Text(t)) => format!("«{}»", t.trim()),
+        Ok(Action::Paste(t)) => format!("вставить «{}»", t.trim()),
         Ok(Action::Language(Lang::Next)) => "Язык▸".into(),
         Ok(Action::Language(Lang::Prev)) => "◂Язык".into(),
         Ok(Action::Language(Lang::Code(c))) => c,
@@ -2386,6 +2729,7 @@ fn pretty(step: &str) -> String {
         Ok(Action::Scale(_)) => "🔍".into(),
         Ok(Action::Quit) => "⏻".into(),
         Ok(Action::Floating) => "⧉".into(),
+        Ok(Action::Nothing) => "нет".into(),
         Ok(Action::Wait(ms)) => format!("⏱{ms}"),
         Ok(Action::Run(c)) => format!("▶ {c}"),
         Ok(Action::PanelToggle(id) | Action::PanelShow(id) | Action::PanelHide(id) | Action::Switch(id) | Action::Set(id)) => id,
@@ -2650,6 +2994,111 @@ struct SettingsDoc {
     preview: Option<sound::Player>,
     /// Раздел «Обновления».
     updates: UpdatesUi,
+    /// Открытый раздел и строка поиска.
+    view: SettingsView,
+}
+
+/// Разделы вкладки «Настройки».
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetSection {
+    #[cfg(not(windows))]
+    Android,
+    Gestures,
+    Input,
+    Caret,
+    Sound,
+    Look,
+    Colors,
+    Updates,
+}
+
+impl Default for SetSection {
+    /// Первый раздел: на Android — включение клавиатуры, на Windows — жесты.
+    fn default() -> Self {
+        Self::ALL[0]
+    }
+}
+
+impl SetSection {
+    #[cfg(windows)]
+    const ALL: [SetSection; 7] = [Self::Gestures, Self::Input, Self::Caret, Self::Sound, Self::Look, Self::Colors, Self::Updates];
+    #[cfg(not(windows))]
+    const ALL: [SetSection; 8] =
+        [Self::Android, Self::Gestures, Self::Input, Self::Caret, Self::Sound, Self::Look, Self::Colors, Self::Updates];
+
+    fn title(self) -> &'static str {
+        match self {
+            #[cfg(not(windows))]
+            Self::Android => "Клавиатура Android",
+            Self::Gestures => "Жесты",
+            Self::Input => "Ввод и панели",
+            Self::Caret => "Значок у курсора",
+            Self::Sound => "Звук",
+            Self::Look => "Вид",
+            Self::Colors => "Цвета",
+            Self::Updates => "Обновления",
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettingsView {
+    section: SetSection,
+    search: String,
+}
+
+/// Для поиска: без регистра, «ё» как «е».
+fn norm(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
+}
+
+/// Строки раздела настроек: подпись слева, поле справа. При поиске строка показывается, если запрос
+/// есть в подписи, в `extra` (текст галочки и т.п.) или в названии раздела; заголовок раздела —
+/// перед первой показанной строкой.
+struct Rows<'q> {
+    q: &'q str,
+    title: &'static str,
+    all: bool,
+    headed: bool,
+}
+
+impl<'q> Rows<'q> {
+    /// Ширина подписей: на телефоне уже, чтобы полю хватило места (подпись переносится).
+    const LABEL_WIDTH: f32 = if cfg!(windows) { 290.0 } else { 150.0 };
+
+    fn new(q: &'q str, title: &'static str) -> Self {
+        Rows { q, title, all: q.is_empty() || norm(title).contains(q), headed: false }
+    }
+
+    fn head(&mut self, ui: &mut egui::Ui) {
+        if !self.headed {
+            if !self.q.is_empty() {
+                ui.add_space(12.0);
+            }
+            ui.heading(self.title);
+            ui.add_space(4.0);
+            self.headed = true;
+        }
+    }
+
+    fn row(&mut self, ui: &mut egui::Ui, label: &str, extra: &str, add: impl FnOnce(&mut egui::Ui)) {
+        if !self.all && !norm(label).contains(self.q) && !norm(extra).contains(self.q) {
+            return;
+        }
+        self.head(ui);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(Self::LABEL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(Self::LABEL_WIDTH);
+                ui.add(egui::Label::new(label).wrap());
+            });
+            add(ui);
+        });
+        ui.add_space(2.0);
+    }
+
+    fn shown(&self) -> bool {
+        self.headed
+    }
 }
 
 /// Раздел «Обновления»: идущая проверка и её итог.
@@ -2742,6 +3191,7 @@ impl SettingsDoc {
             #[cfg(windows)]
             preview: None,
             updates: UpdatesUi::default(),
+            view: SettingsView::default(),
         };
         s.last = Some(s.render());
         s
@@ -2766,6 +3216,7 @@ impl SettingsDoc {
             d[k] = if r.fract() == 0.0 { toml_edit::value(r as i64) } else { toml_edit::value(r) };
         }
         d["circles"] = toml_edit::value(v.circles);
+        d["auto_shift"] = toml_edit::value(v.auto_shift);
         d["snap"] = toml_edit::value(v.snap);
         d["pen_windows_gestures"] = toml_edit::value(v.pen_windows_gestures);
         d["check_updates"] = toml_edit::value(v.check_updates);
@@ -2841,9 +3292,11 @@ impl SettingsDoc {
             let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
             let try_text = std::mem::take(&mut self.try_text);
             let updates = std::mem::take(&mut self.updates);
+            let view = std::mem::take(&mut self.view);
             *self = SettingsDoc::load(&dir);
             self.try_text = try_text;
             self.updates = updates;
+            self.view = view;
             return;
         }
         let text = self.render();
@@ -2871,91 +3324,167 @@ impl SettingsDoc {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, panels: &[(String, String)], dir: &Path) {
+        // Пришли по кнопке «Доступна версия…» — сразу раздел «Обновления».
+        if self.updates.reveal {
+            self.view.section = SetSection::Updates;
+            self.view.search.clear();
+        }
+        egui::Panel::top("settings_sections").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.view.search).hint_text("🔍 Поиск по настройкам").desired_width(200.0));
+                if !self.view.search.is_empty() && ui.small_button("✕").on_hover_text("Очистить поиск").clicked() {
+                    self.view.search.clear();
+                }
+                ui.separator();
+                let searching = !self.view.search.trim().is_empty();
+                for sec in SetSection::ALL {
+                    let on = !searching && self.view.section == sec;
+                    if ui.selectable_label(on, sec.title()).clicked() {
+                        self.view.section = sec;
+                        self.view.search.clear();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                #[cfg(not(windows))]
-                self.android_ui(ui, panels, dir);
-                self.updates_ui(ui, dir);
-                let v = &mut self.values;
-                ui.heading("Жесты");
-                egui::Grid::new("gestures").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label("Свайп пером или мышью: провести на");
-                    ui.add(egui::Slider::new(&mut v.swipe_distance, 0.1..=1.5).text("клетки"));
-                    ui.end_row();
-                    ui.label("Свайп пальцем: провести на");
-                    ui.add(egui::Slider::new(&mut v.swipe_distance_touch, 0.1..=1.5).text("клетки"));
-                    ui.end_row();
-                    ui.label("Долгое нажатие через");
-                    ui.add(egui::Slider::new(&mut v.long_press_ms, 150..=1500).suffix(" мс"));
-                    ui.end_row();
-                    ui.label("Автоповтор: пауза между повторами");
-                    ui.add(egui::Slider::new(&mut v.repeat_interval_ms, 10..=300).suffix(" мс"));
-                    ui.end_row();
-                    ui.label("Двойное касание Shift/Ctrl (фиксация)");
-                    ui.add(egui::Slider::new(&mut v.double_tap_ms, 150..=800).suffix(" мс"));
-                    ui.end_row();
-                    ui.label("Шаг слайдера");
-                    ui.add(egui::Slider::new(&mut v.slide_step, 0.05..=1.0).text("клетки"));
-                    ui.end_row();
-                    ui.label("Круговые жесты");
-                    ui.checkbox(&mut v.circles, "включены");
-                    ui.end_row();
-                    ui.label("Круг засчитывается от");
-                    ui.add(egui::Slider::new(&mut v.circle_degrees, 180.0..=540.0).suffix("°"));
-                    ui.end_row();
-                    #[cfg(windows)]
-                    {
-                        ui.label("Перетаскивание панелей");
-                        ui.checkbox(&mut v.snap, "прилипать к краям экрана и других панелей");
-                        ui.end_row();
-                        ui.label("Жесты пера Windows на панелях");
-                        ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
-                        ui.end_row();
+                let q = norm(self.view.search.trim());
+                let mut found = false;
+                for sec in SetSection::ALL {
+                    if q.is_empty() && sec != self.view.section {
+                        continue;
                     }
+                    found |= self.section_ui(ui, sec, &q, panels, dir);
+                }
+                if !q.is_empty() && !found {
+                    ui.weak("Ничего не нашлось.");
+                }
+            });
+        });
+    }
+
+    /// Один раздел настроек. При поиске (`q` не пустой) — только подходящие строки (или весь раздел,
+    /// если подходит его название); возвращает, показано ли что-нибудь.
+    fn section_ui(&mut self, ui: &mut egui::Ui, sec: SetSection, q: &str, panels: &[(String, String)], dir: &Path) -> bool {
+        // Разделы целиком (не строками): ищутся по словам.
+        let whole = |words: &[&str]| q.is_empty() || std::iter::once(sec.title()).chain(words.iter().copied()).any(|w| norm(w).contains(q));
+        match sec {
+            #[cfg(not(windows))]
+            SetSection::Android => {
+                if !whole(&[
+                    "языки", "раскладки", "высота", "плавающие", "вибрация", "поле ввода", "открывать клавиатуру", "числа",
+                    "numpad", "первая панель", "папка настроек", "apps data", "стрелка тачпада", "специальные возможности",
+                    "взять настройки", "стандартные панели", "включить", "выбрать",
+                ]) {
+                    return false;
+                }
+                if !q.is_empty() {
+                    ui.add_space(12.0);
+                }
+                self.android_ui(ui, panels, dir);
+                true
+            }
+            SetSection::Updates => {
+                if !whole(&["версия", "проверить", "проверять при запуске", "github", "скачать", "выпуск", "пропустить"]) {
+                    return false;
+                }
+                if !q.is_empty() {
+                    ui.add_space(12.0);
+                }
+                self.updates_ui(ui, dir);
+                true
+            }
+            SetSection::Gestures => {
+                let v = &mut self.values;
+                let mut r = Rows::new(q, sec.title());
+                r.row(ui, "Свайп пером или мышью: провести на", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.swipe_distance, 0.1..=1.5).text("клетки"));
                 });
-                // Значок у курсора: на Android — при панелях поверх экрана (служба стрелки).
+                r.row(ui, "Свайп пальцем: провести на", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.swipe_distance_touch, 0.1..=1.5).text("клетки"));
+                });
+                r.row(ui, "Долгое нажатие через", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.long_press_ms, 150..=1500).suffix(" мс"));
+                });
+                r.row(ui, "Автоповтор: пауза между повторами", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.repeat_interval_ms, 10..=300).suffix(" мс"));
+                });
+                r.row(ui, "Двойное касание Shift/Ctrl (фиксация)", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.double_tap_ms, 150..=800).suffix(" мс"));
+                });
+                r.row(ui, "Шаг слайдера", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.slide_step, 0.05..=1.0).text("клетки"));
+                });
+                r.row(ui, "Круговые жесты", "включены", |ui| {
+                    ui.checkbox(&mut v.circles, "включены");
+                });
+                r.row(ui, "Круг засчитывается от", "градусов", |ui| {
+                    ui.add(egui::Slider::new(&mut v.circle_degrees, 180.0..=540.0).suffix("°"));
+                });
+                r.shown()
+            }
+            SetSection::Input => {
+                let v = &mut self.values;
+                let mut r = Rows::new(q, sec.title());
+                r.row(ui, "Заглавная сама", "Shift на новой строке и после «. », «? », «! »", |ui| {
+                    ui.checkbox(&mut v.auto_shift, "Shift на новой строке и после «. », «? », «! »");
+                });
+                #[cfg(windows)]
                 {
-                ui.add_space(12.0);
-                ui.heading("Значок у текстового курсора");
-                ui.weak("Когда курсор встаёт в поле ввода, рядом появляется значок клавиатуры; касание открывает выбранную панель.");
-                egui::Grid::new("caret").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label("Значок");
+                    r.row(ui, "Перетаскивание панелей", "прилипать к краям экрана и других панелей", |ui| {
+                        ui.checkbox(&mut v.snap, "прилипать к краям экрана и других панелей");
+                    });
+                    r.row(ui, "Жесты пера Windows на панелях", "оставить (зажатие = правый клик, флики)", |ui| {
+                        ui.checkbox(&mut v.pen_windows_gestures, "оставить (зажатие = правый клик, флики)");
+                    });
+                }
+                r.shown()
+            }
+            SetSection::Caret => {
+                let v = &mut self.values;
+                let mut r = Rows::new(q, sec.title());
+                if q.is_empty() {
+                    r.head(ui);
+                    ui.weak("Когда курсор встаёт в поле ввода, рядом появляется значок клавиатуры; касание открывает выбранную панель.");
+                    ui.add_space(4.0);
+                }
+                r.row(ui, "Значок у курсора", "показывать", |ui| {
                     ui.checkbox(&mut v.caret_icon, "показывать");
-                    ui.end_row();
-                    ui.label("Открывает панель");
+                });
+                r.row(ui, "Открывает панель", "", |ui| {
                     let name = panels.iter().find(|(id, _)| *id == v.caret_icon_panel).map(|(_, n)| n.clone()).unwrap_or_else(|| v.caret_icon_panel.clone());
                     egui::ComboBox::from_id_salt("caret_panel").selected_text(name).show_ui(ui, |ui| {
                         for (id, n) in panels {
                             ui.selectable_value(&mut v.caret_icon_panel, id.clone(), n);
                         }
                     });
-                    ui.end_row();
-                    ui.label("Прятать через");
-                    ui.add(egui::Slider::new(&mut v.caret_icon_timeout, 0.0..=30.0).step_by(0.5).suffix(" с")).on_hover_text("0 — не прятать");
-                    ui.end_row();
-                    ui.label("Размер значка");
-                    ui.add(egui::Slider::new(&mut v.caret_icon_size, 16.0..=96.0).suffix(" т."));
-                    ui.end_row();
-                    ui.label("Панель");
-                    ui.checkbox(&mut v.caret_panel_near, "ставить под курсором");
-                    ui.end_row();
                 });
-                }
-                ui.add_space(12.0);
-                ui.heading("Звук нажатий");
-                egui::Grid::new("sound").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label("Звук");
+                r.row(ui, "Прятать значок через", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.caret_icon_timeout, 0.0..=30.0).step_by(0.5).suffix(" с")).on_hover_text("0 — не прятать");
+                });
+                r.row(ui, "Размер значка", "", |ui| {
+                    ui.add(egui::Slider::new(&mut v.caret_icon_size, 16.0..=96.0).suffix(" т."));
+                });
+                r.row(ui, "Панель у курсора", "ставить под курсором", |ui| {
+                    ui.checkbox(&mut v.caret_panel_near, "ставить под курсором");
+                });
+                r.shown()
+            }
+            SetSection::Sound => {
+                let v = &mut self.values;
+                let mut r = Rows::new(q, sec.title());
+                r.row(ui, "Звук нажатий", "щёлкать при касании кнопок", |ui| {
                     ui.checkbox(&mut v.sound, "щёлкать при касании кнопок");
-                    ui.end_row();
-                    ui.label("Громкость");
+                });
+                r.row(ui, "Громкость", "звука", |ui| {
                     ui.add(egui::Slider::new(&mut v.sound_volume, 0..=100).suffix("%"));
-                    ui.end_row();
-                    #[cfg(windows)]
+                });
+                #[cfg(windows)]
+                {
                     let mut play = None;
-                    #[cfg(windows)]
                     for (kind, file) in sound::Kind::ALL.into_iter().zip([&mut v.sound_key, &mut v.sound_delete, &mut v.sound_system]) {
-                        ui.label(kind.title());
-                        ui.horizontal(|ui| {
+                        r.row(ui, kind.title(), "звук wav файл", |ui| {
                             ui.add(egui::TextEdit::singleline(file).hint_text("встроенный щелчок").desired_width(170.0))
                                 .on_hover_text("Пусто — встроенный щелчок, none — без звука, или WAV-файл");
                             if ui.button("Обзор…").clicked()
@@ -2967,9 +3496,7 @@ impl SettingsDoc {
                                 play = Some(kind);
                             }
                         });
-                        ui.end_row();
                     }
-                    #[cfg(windows)]
                     if let Some(kind) = play {
                         // Прежний проигрыватель останавливается раньше, чем создаётся новый.
                         drop(self.preview.take());
@@ -2977,51 +3504,60 @@ impl SettingsDoc {
                         p.play(kind);
                         self.preview = Some(p);
                     }
-                });
-                ui.add_space(12.0);
-                ui.heading("Вид");
-                egui::Grid::new("look").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                    ui.label("Шрифт подписей");
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut v.font);
-                        egui::ComboBox::from_id_salt("fonts").selected_text("▾").width(30.0).show_ui(ui, |ui| {
-                            for f in ["Segoe UI", "Comfortaa", "Arial", "Calibri", "Consolas", "Verdana", "Tahoma"] {
-                                ui.selectable_value(&mut v.font, f.to_string(), f);
-                            }
-                        });
-                        ui.checkbox(&mut v.bold, "жирный");
+                }
+                r.shown()
+            }
+            SetSection::Look => {
+                let v = &mut self.values;
+                let mut r = Rows::new(q, sec.title());
+                r.row(ui, "Шрифт подписей", "жирный", |ui| {
+                    ui.text_edit_singleline(&mut v.font);
+                    egui::ComboBox::from_id_salt("fonts").selected_text("▾").width(30.0).show_ui(ui, |ui| {
+                        for f in ["Segoe UI", "Comfortaa", "Arial", "Calibri", "Consolas", "Verdana", "Tahoma"] {
+                            ui.selectable_value(&mut v.font, f.to_string(), f);
+                        }
                     });
-                    ui.end_row();
-                    ui.label("Скругление кнопок");
+                    ui.checkbox(&mut v.bold, "жирный");
+                });
+                r.row(ui, "Скругление кнопок", "", |ui| {
                     ui.add(egui::Slider::new(&mut v.theme.radius, 0.0..=0.5));
-                    ui.end_row();
-                    let t = &mut v.theme;
-                    let colors: [(&str, &mut Color); 12] = [
-                        ("Фон панели", &mut t.background),
-                        ("Кнопка", &mut t.key),
-                        ("Кнопка другого цвета", &mut t.key_accent),
-                        ("Под пером (наведение)", &mut t.key_hover),
-                        ("Нажатая", &mut t.key_pressed),
-                        ("Модификатор на одно нажатие", &mut t.key_latched),
-                        ("Зафиксированный модификатор", &mut t.key_locked),
-                        ("Текст", &mut t.text),
-                        ("Текст нажатой", &mut t.text_pressed),
-                        ("Подписи свайпов", &mut t.hint),
-                        ("Выбранный свайп", &mut t.hint_active),
-                        ("Рамка при перетаскивании", &mut t.border),
-                    ];
-                    for (name, c) in colors {
-                        ui.label(name);
+                });
+                if r.shown() && q.is_empty() {
+                    ui.weak("Изменения применяются сразу ко всем панелям.");
+                }
+                r.shown()
+            }
+            SetSection::Colors => {
+                let t = &mut self.values.theme;
+                let mut r = Rows::new(q, sec.title());
+                let colors: [(&str, &mut Color); 12] = [
+                    ("Фон панели", &mut t.background),
+                    ("Кнопка", &mut t.key),
+                    ("Кнопка другого цвета", &mut t.key_accent),
+                    ("Под пером (наведение)", &mut t.key_hover),
+                    ("Нажатая", &mut t.key_pressed),
+                    ("Модификатор на одно нажатие", &mut t.key_latched),
+                    ("Зафиксированный модификатор", &mut t.key_locked),
+                    ("Текст", &mut t.text),
+                    ("Текст нажатой", &mut t.text_pressed),
+                    ("Подписи свайпов", &mut t.hint),
+                    ("Выбранный свайп", &mut t.hint_active),
+                    ("Рамка при перетаскивании", &mut t.border),
+                ];
+                for (name, c) in colors {
+                    r.row(ui, name, "цвет", |ui| {
                         let mut c32 = color32(*c);
                         if ui.color_edit_button_srgba(&mut c32).changed() {
                             *c = Color::parse(&hex(c32)).unwrap_or(*c);
                         }
-                        ui.end_row();
-                    }
-                });
-                ui.weak("Изменения применяются сразу ко всем панелям.");
-            });
-        });
+                    });
+                }
+                if r.shown() && q.is_empty() {
+                    ui.weak("Изменения применяются сразу ко всем панелям.");
+                }
+                r.shown()
+            }
+        }
     }
 
     /// «Обновления»: версия, проверка по кнопке и при запуске, найденный выпуск — скачать архив
@@ -3275,6 +3811,67 @@ mod tests {
             let step = symbol_step(&c.to_string());
             assert_eq!(action::parse(&step), Ok(Action::Text(c.to_string())), "{c}");
         }
+    }
+
+    #[test]
+    fn typed_char_is_what_the_key_shows_and_types() {
+        // Латинская буква и цифра — клавиша (следует раскладке, работает с Ctrl).
+        assert_eq!(typed_step('a', None), "a");
+        assert_eq!(typed_step('A', None), "shift+a");
+        assert_eq!(typed_step('7', None), "7");
+        assert_eq!(typed_step(' ', None), "space");
+        // Знак и буква другой раскладки — сами по себе, в любой раскладке («б» на клавише «,»).
+        assert_eq!(typed_step('б', None), "text:б");
+        assert_eq!(typed_step(',', None), "text:,");
+        assert_eq!(typed_step('.', None), "text:.");
+        assert_eq!(typed_step('<', None), "<");
+        assert_eq!(typed_step('@', None), "@");
+        // В слое или клавиатуре своей раскладки буква этого языка остаётся клавишей (Shift — заглавная).
+        assert_eq!(typed_step('б', Some("RU")), "б");
+        assert_eq!(typed_step('Й', Some("RU")), "shift+й");
+        assert_eq!(typed_step(',', Some("RU")), "text:,");
+        assert_eq!(typed_step('б', Some("EN")), "text:б");
+        for c in ['б', ',', '.', ';', 'ж', '<', 'ё'] {
+            let step = typed_step(c, None);
+            assert_eq!(action::parse(&step), Ok(Action::Text(c.to_string())), "{c}");
+        }
+    }
+
+    #[test]
+    fn single_char_fields_and_paste() {
+        assert_eq!(single_char_step("б", None).as_deref(), Some("text:б"));
+        assert_eq!(single_char_step(" б ", None).as_deref(), Some("text:б"));
+        assert_eq!(single_char_step(" ", None).as_deref(), Some("space"));
+        assert_eq!(single_char_step("ctrl+c", None), None);
+        assert_eq!(single_char_step("", None), None);
+        assert_eq!(pasted_step("б\n", None), "text:б");
+        assert_eq!(pasted_step("ctrl+shift+z", None), "ctrl+shift+z");
+        assert_eq!(pasted_step("привет мир", None), "text:привет мир");
+        assert_eq!(pasted_step("½", None), "½");
+        // Обратно: знак-текст со своей клавишей можно снова сделать клавишей.
+        assert_eq!(key_step_for_text("text:б").as_deref(), Some("б"));
+        assert_eq!(key_step_for_text("text:,").as_deref(), Some(","));
+        assert_eq!(key_step_for_text("@"), None);
+        assert_eq!(key_step_for_text("text:ab"), None);
+        assert_eq!(key_step_for_text("a"), None);
+    }
+
+    #[test]
+    fn captured_key_becomes_action() {
+        let key = |key: Key, modifiers: egui::Modifiers| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+        let none = egui::Modifiers::NONE;
+        // Буква приходит и клавишей, и текстом — берётся текст (символ своей раскладки).
+        let typed = [key(Key::Comma, none), egui::Event::Text("б".into())];
+        assert_eq!(captured_step(&typed, None), Some(Some("text:б".into())));
+        let typed = [key(Key::A, none), egui::Event::Text("a".into())];
+        assert_eq!(captured_step(&typed, None), Some(Some("a".into())));
+        assert_eq!(captured_step(&[key(Key::Enter, none)], None), Some(Some("enter".into())));
+        assert_eq!(captured_step(&[key(Key::F5, egui::Modifiers::SHIFT)], None), Some(Some("shift+f5".into())));
+        assert_eq!(captured_step(&[key(Key::C, egui::Modifiers::CTRL)], None), Some(Some("ctrl+c".into())));
+        assert_eq!(captured_step(&[key(Key::Space, none), egui::Event::Text(" ".into())], None), Some(Some("space".into())));
+        assert_eq!(captured_step(&[key(Key::Escape, none)], None), Some(None));
+        assert_eq!(captured_step(&[key(Key::A, none)], None), None);
+        assert_eq!(captured_step(&[], None), None);
     }
 
     #[test]
