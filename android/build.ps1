@@ -41,8 +41,11 @@ if ($Test) {
 # --- Инструменты Android ---------------------------------------------------------------------------
 $sdk = $env:ANDROID_HOME
 if (-not $sdk) { Fail 'ANDROID_HOME не задан: сначала . C:\Dev\env.ps1' }
-$platform = Get-ChildItem (Join-Path $sdk 'platforms') -Directory | Sort-Object { [int]($_.Name -replace '\D', '') } -Descending | Select-Object -First 1
-$bt = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+# Только обычные версии: android-35, 35.0.0 (без предварительных вроде android-36-ext или 36.0.0-rc1).
+$platform = Get-ChildItem (Join-Path $sdk 'platforms') -Directory | Where-Object { $_.Name -match '^android-\d+$' } |
+    Sort-Object { [int]($_.Name -replace '\D', '') } -Descending | Select-Object -First 1
+$bt = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory | Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (-not $platform -or -not $bt) { Fail "Нет платформы или build-tools в $sdk" }
 $androidJar = Join-Path $platform.FullName 'android.jar'
 $aapt2 = Join-Path $bt.FullName 'aapt2.exe'
@@ -129,7 +132,12 @@ try { Run $aapt add "$out\base.apk" @entries | Out-Null } finally { Pop-Location
 Run $zipalign -f 4 "$out\base.apk" "$out\aligned.apk"
 
 # Свой ключ подписи: лежит рядом с SDK, не в репозитории. Без него обновление не встанет поверх.
-$keystore = Join-Path (Split-Path $sdk -Parent) 'bestkeyboard.keystore'
+# Выпуск на GitHub (.github/workflows/release.yml) передаёт ключ и пароли из секретов через BK_KEYSTORE*.
+$keystore = if ($env:BK_KEYSTORE) { $env:BK_KEYSTORE } else { Join-Path (Split-Path $sdk -Parent) 'bestkeyboard.keystore' }
+$ksAlias = if ($env:BK_KEY_ALIAS) { $env:BK_KEY_ALIAS } else { 'bestkeyboard' }
+$ksPass = if ($env:BK_KEYSTORE_PASSWORD) { $env:BK_KEYSTORE_PASSWORD } else { 'bestkeyboard' }
+$keyPass = if ($env:BK_KEY_PASSWORD) { $env:BK_KEY_PASSWORD } else { $ksPass }
+if ($env:BK_KEYSTORE -and -not (Test-Path $keystore)) { Fail "Нет ключа подписи $keystore" }
 if (-not (Test-Path $keystore)) {
     Write-Host "Создаю ключ подписи $keystore"
     Run $keytool -genkeypair -keystore $keystore -alias bestkeyboard -keyalg RSA -keysize 2048 -validity 36500 `
@@ -138,7 +146,10 @@ if (-not (Test-Path $keystore)) {
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $apk = Join-Path $dist 'BestKeyboard.apk'
-Run $apksigner sign --ks $keystore --ks-key-alias bestkeyboard --ks-pass pass:bestkeyboard --key-pass pass:bestkeyboard `
+# Пароли — через переменные окружения, а не в командной строке (её видно в логах).
+$env:BK_KS_PASS = $ksPass
+$env:BK_KEY_PASS = $keyPass
+Run $apksigner sign --ks $keystore --ks-key-alias $ksAlias --ks-pass env:BK_KS_PASS --key-pass env:BK_KEY_PASS `
     --out "$out\signed.apk" "$out\aligned.apk"
 Copy-Item -Force "$out\signed.apk" $apk
 Write-Host ("Готово: dist\BestKeyboard.apk ({0:N0} КБ, версия $version, сборка $code)" -f ((Get-Item $apk).Length / 1KB)) -ForegroundColor Green
