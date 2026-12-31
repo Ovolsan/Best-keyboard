@@ -29,7 +29,8 @@ jobs:
           $start = Get-Date
           $p = Start-Process .\setup.exe -ArgumentList '/S' -PassThru -Wait
           "setup exit: $($p.ExitCode)"
-          $dir = Join-Path $env:ProgramFiles 'Best keyboard'
+          $dir = (Get-ItemProperty 'HKLM:\Software\Best keyboard').InstallDir
+          "install dir: $dir"
           Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
           Add-Type @"
           using System; using System.Text; using System.Runtime.InteropServices;
