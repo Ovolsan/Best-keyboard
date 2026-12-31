@@ -1,0 +1,79 @@
+# Проверка выпуска на чистой Windows: ставит установщик (и распаковывает zip), запускает
+# BestKeyboard.exe и смотрит, жив ли процесс, какие у него окна и что записано в журнал ошибок.
+name: Проверка запуска
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Метка выпуска"
+        required: true
+        default: "20261231"
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - name: Скачать файлы выпуска
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $base = "https://github.com/${{ github.repository }}/releases/download/$env:TAG"
+          Invoke-WebRequest "$base/BestKeyboard_$($env:TAG)_setup.exe" -OutFile setup.exe
+          Invoke-WebRequest "$base/BestKeyboard_$($env:TAG)_x64.zip" -OutFile x64.zip
+          Expand-Archive x64.zip -DestinationPath portable
+      - name: Установить и запустить
+        shell: pwsh
+        run: |
+          $start = Get-Date
+          $p = Start-Process .\setup.exe -ArgumentList '/S' -PassThru -Wait
+          "setup exit: $($p.ExitCode)"
+          $dir = Join-Path $env:ProgramFiles 'Best keyboard'
+          Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
+          Add-Type @"
+          using System; using System.Text; using System.Runtime.InteropServices;
+          public static class W {
+            public delegate bool P(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(P p, IntPtr l);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            public struct RECT { public int L, T, R, B; }
+          }
+          "@
+          function Probe($exe, $label) {
+            "=== ${label}: $exe"
+            $t0 = Get-Date
+            $proc = Start-Process $exe -WorkingDirectory (Split-Path $exe) -PassThru
+            Start-Sleep 15
+            $proc.Refresh()
+            "exited: $($proc.HasExited)"
+            if ($proc.HasExited) { "exit code: $($proc.ExitCode) (0x{0:X8})" -f $proc.ExitCode }
+            Get-Process BestKeyboard -ErrorAction SilentlyContinue | Select-Object Id, MainWindowTitle, WorkingSet64 | Format-Table | Out-String
+            $ids = @(Get-Process BestKeyboard -ErrorAction SilentlyContinue | ForEach-Object Id)
+            $found = New-Object 'System.Collections.Generic.List[string]'
+            [W]::EnumWindows({ param($h, $l)
+              $procId = 0; [void][W]::GetWindowThreadProcessId($h, [ref]$procId)
+              if ($ids -contains $procId) {
+                $sb = New-Object Text.StringBuilder 256; [void][W]::GetClassName($h, $sb, 256)
+                $r = New-Object W+RECT; [void][W]::GetWindowRect($h, [ref]$r)
+                $found.Add("window: class=$($sb) visible=$([W]::IsWindowVisible($h)) rect=$($r.L),$($r.T),$($r.R),$($r.B)")
+              }
+              $true }, [IntPtr]::Zero) | Out-Null
+            "windows: $($found.Count)"
+            $found
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $t0 } -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match 'BestKeyboard|best-keyboard' } |
+              Select-Object TimeCreated, ProviderName, Id, Message | Format-List | Out-String -Width 300
+            Get-ChildItem (Split-Path $exe) -Recurse -File | Where-Object LastWriteTime -gt $t0 | Select-Object FullName | Out-String
+            Get-Process BestKeyboard -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+          }
+          Probe (Join-Path $dir 'BestKeyboard.exe') 'установленный'
+          Probe (Resolve-Path portable\BestKeyboard.exe).Path 'из zip'
+          "=== WER"
+          Get-ChildItem 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue' -Recurse -Filter *.wer -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -gt $start -and $_.FullName -match 'BestKeyboard' } |
+            ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Encoding Unicode | Select-Object -First 60 }
