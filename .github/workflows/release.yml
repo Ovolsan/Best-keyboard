@@ -58,7 +58,9 @@ jobs:
 
   windows:
     needs: prepare
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04: MinGW из Ubuntu 26.04 (binutils 2.45) собирает exe, который сразу падает
+    # с переполнением стека (0xC00000FD). С binutils 2.41/2.42 exe работает.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Версия из метки
@@ -155,8 +157,36 @@ jobs:
           path: dist/BestKeyboard.apk
           if-no-files-found: error
 
+  # Перед выпуском: exe запускается на чистой Windows с панелями по умолчанию и не падает.
+  check:
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe
+          path: exe
+      - name: Запуск exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force run\config | Out-Null
+          Copy-Item exe\best-keyboard.exe run\BestKeyboard.exe
+          Copy-Item defaults\settings.toml run\config\
+          Copy-Item -Recurse defaults\panels run\config\panels
+          if (Test-Path defaults\icons) { Copy-Item -Recurse defaults\icons run\config\icons }
+          $p = Start-Process (Resolve-Path run\BestKeyboard.exe) -WorkingDirectory (Resolve-Path run) -PassThru
+          Start-Sleep 12
+          $p.Refresh()
+          if ($p.HasExited) {
+            Write-Host ("::error::BestKeyboard.exe завершился сам, код 0x{0:X8}" -f $p.ExitCode)
+            exit 1
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "BestKeyboard.exe работает"
+
   release:
-    needs: [prepare, windows, android]
+    needs: [prepare, windows, android, check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -2,7 +2,8 @@
 ; (.github/workflows/release.yml), можно и вручную:
 ;   makensis -DVERSION=2026.12.31 -DSRC=папка_с_BestKeyboard.exe_и_config -DOUT=BestKeyboard_setup.exe installer\BestKeyboard.nsi
 ;
-; Ставит в Program Files\Best keyboard: BestKeyboard.exe и папку config. Настройки, которые уже есть,
+; Ставит в <системный диск>\Programs\Best keyboard (C:\Programs\Best keyboard): BestKeyboard.exe и папку config.
+; Прежняя установка в Program Files переносится: настройки копируются, старые файлы удаляются. Настройки, которые уже есть,
 ; не трогает (кладёт только недостающие файлы). Ярлыки — в меню «Пуск» и, по желанию, на рабочем столе.
 ; Удаление — через «Приложения» Windows; настройки удаляются, только если согласиться.
 
@@ -26,8 +27,7 @@ SetCompressor /SOLID lzma
 
 Name "${APP}"
 OutFile "${OUT}"
-InstallDir "$PROGRAMFILES64\${APP}"
-InstallDirRegKey HKLM "Software\${APP}" "InstallDir"
+; Папка по умолчанию — в .onInit (системный диск); /D=папка в командной строке её заменяет.
 RequestExecutionLevel admin
 BrandingText "${APP} ${VERSION}"
 
@@ -41,6 +41,7 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "Ovolsan"
 
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "LogicLib.nsh"
 
 !define MUI_ICON "..\assets\icon.ico"
 !define MUI_UNICON "..\assets\icon.ico"
@@ -73,6 +74,16 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ${If} $INSTDIR == ""
+    ReadRegStr $1 HKLM "Software\${APP}" "InstallDir"
+    StrCpy $0 $WINDIR 2
+    ${If} $1 == ""
+    ${OrIf} $1 == "$PROGRAMFILES64\${APP}"
+      StrCpy $INSTDIR "$0\Programs\${APP}"
+    ${Else}
+      StrCpy $INSTDIR $1
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -82,6 +93,20 @@ FunctionEnd
 Section "${APP}" SecMain
   SectionIn RO
   !insertmacro CloseApp
+  ; Прежняя установка в другой папке (например, Program Files): перенести настройки и убрать её.
+  ReadRegStr $1 HKLM "Software\${APP}" "InstallDir"
+  ${If} $1 != ""
+  ${AndIf} $1 != $INSTDIR
+  ${AndIf} ${FileExists} "$1\${EXE}"
+    ${IfNot} ${FileExists} "$INSTDIR\config\settings.toml"
+      CreateDirectory "$INSTDIR\config"
+      CopyFiles /SILENT "$1\config\*.*" "$INSTDIR\config"
+    ${EndIf}
+    Delete "$1\${EXE}"
+    Delete "$1\Uninstall.exe"
+    RMDir /r "$1\config"
+    RMDir "$1"
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "${SRC}\${EXE}"
   ; Свои настройки и панели остаются: из комплекта — только файлы, которых ещё нет.
