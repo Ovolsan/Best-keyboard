@@ -7,6 +7,7 @@
 #   ANDROID_KEY_PASSWORD      — пароль ключа (если не задан — как у хранилища);
 #   ANDROID_KEY_ALIAS         — имя ключа (если не задано — bestkeyboard).
 # Описание выпуска — из .github/release-notes.md ({tag} заменяется меткой).
+# Файлы: BestKeyboard_<метка>_setup.exe (установщик, installer/BestKeyboard.nsi), _x64.zip (без установки), _arm64.apk.
 name: Выпуск
 
 on:
@@ -16,6 +17,10 @@ on:
         description: "Метка выпуска (YYYYMMDD). Пусто — сегодняшняя дата"
         required: false
         default: ""
+      replace:
+        description: "Заменить выпуск, если выпуск с этой меткой уже есть"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -26,22 +31,29 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      replace: ${{ steps.v.outputs.replace }}
     steps:
       - id: v
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_REPLACE: ${{ github.event.inputs.replace }}
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${INPUT_TAG// /}"
           if [ -z "$tag" ]; then tag=$(TZ=Europe/Kyiv date +%Y%m%d); fi
           if ! [[ "$tag" =~ ^20[0-9]{6}$ ]]; then echo "::error::Метка должна быть вида 20261231, а не «$tag»"; exit 1; fi
+          replace=false
           if gh api "repos/${{ github.repository }}/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "::error::Выпуск с меткой $tag уже есть: укажите другую дату"; exit 1
+            if [ "$INPUT_REPLACE" != "true" ]; then
+              echo "::error::Выпуск $tag уже есть: укажите другую дату или поставьте галочку «Заменить выпуск»"; exit 1
+            fi
+            replace=true
           fi
           # 20261231 → 2026.12.31 (так программа сравнивает свою версию с выпуском на GitHub)
           version="${tag:0:4}.$((10#${tag:4:2})).$((10#${tag:6:2}))"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "replace=$replace" >> "$GITHUB_OUTPUT"
           echo "Выпуск $tag, версия $version" >> "$GITHUB_STEP_SUMMARY"
 
   windows:
@@ -163,13 +175,23 @@ jobs:
           [ -d defaults/icons ] && cp -r defaults/icons pack/config/
           (cd pack && zip -r -q "../out/BestKeyboard_${TAG}_x64.zip" .)
           cp art/apk/BestKeyboard.apk "out/BestKeyboard_${TAG}_arm64.apk"
-          ls -la out
+      - name: Установщик (NSIS)
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          sudo apt-get install -y -q nsis
+          makensis -V2 -DVERSION="$VERSION" -DSRC="$PWD/pack" -DOUT="$PWD/out/BestKeyboard_${TAG}_setup.exe" installer/BestKeyboard.nsi
       - name: Публикация
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          ls -la out
           sed "s/{tag}/$TAG/g" .github/release-notes.md > notes.md
+          if [ "${{ needs.prepare.outputs.replace }}" = "true" ]; then
+            gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag
+          fi
           gh release create "$TAG" out/* --repo "${{ github.repository }}" --target "${{ github.sha }}" \
             --title "Best keyboard $TAG" --notes-file notes.md
           echo "Готово: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

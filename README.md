@@ -314,8 +314,10 @@ cargo build --release
 ### Выпуск на GitHub
 
 Actions → «Выпуск» → Run workflow: собирает `BestKeyboard.exe` и APK, подписывает APK своим ключом и
-публикует выпуск `BestKeyboard_<дата>_x64.zip` и `BestKeyboard_<дата>_arm64.apk`. Метка по умолчанию —
-сегодняшняя дата; версию в `Cargo.toml` для сборки workflow ставит по ней сам. Описание выпуска —
+публикует выпуск: установщик `BestKeyboard_<дата>_setup.exe` (NSIS, `installer/BestKeyboard.nsi`),
+`BestKeyboard_<дата>_x64.zip` без установки и `BestKeyboard_<дата>_arm64.apk`. Метка по умолчанию —
+сегодняшняя дата; версию в `Cargo.toml` для сборки workflow ставит по ней сам. Выпуск с той же меткой
+пересобирается галочкой «Заменить выпуск». Описание выпуска —
 `.github/release-notes.md`. Ключ — в секретах репозитория (Settings → Secrets and variables → Actions):
 `ANDROID_KEYSTORE_BASE64` — файл `bestkeyboard.keystore` в base64:
 
